@@ -86,8 +86,8 @@ impl Checkpoint {
 
     /// A PyTorch `torch.save` archive (`.pth`) of a state dict, read into memory (`pth`).
     pub fn read_pth(path: &Path) -> Result<Self, Error> {
-        let bytes = std::fs::read(path).map_err(Error::io(path))?;
-        let entries = pth::tensors(&bytes)
+        let mut bytes = std::fs::read(path).map_err(Error::io(path))?;
+        let entries = pth::tensors(&mut bytes)
             .map_err(|error| Error::Format(format!("{}: {error}", path.display())))?;
         Ok(Self {
             bytes,

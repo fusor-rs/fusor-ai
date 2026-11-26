@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use serde::de::DeserializeOwned;
 
 pub use checkpoint::Checkpoint;
-pub use npz::{Array, Values, read_npz};
+pub use npz::{Array, Values, read_npy, read_npz};
 pub use onnx::{Node, Onnx, OnnxTensor};
 pub use profile::{Profile, profile};
 pub use table::{Layout, Table};

@@ -12,16 +12,14 @@
 //! `p.blocks.{b}.units.{u}.{snake1, conv1, snake2, conv2}`, `p.snake` and `p.output`; a snake
 //! `s` is the vectors `s.alpha` and `s.beta`, both the logarithms of its parameters.
 
-mod convnext;
-
 use std::ops::Range;
 
 use bundle::{Load, Store};
 use kernels::{Linear, Vector};
 use team::{Ctx, PerThread, SharedBuf};
 
-use self::convnext::{Buffers, Call, ConvNext};
 use crate::causal::{self, CausalConv, Product, Scratch};
+use crate::convnext::{self, Buffers, Call, ConvNext};
 
 /// SnakeBeta's `no_div_by_zero`.
 const SNAKE_EPSILON: f32 = 1e-9;
@@ -386,7 +384,7 @@ impl Shape {
         convnext::Shape {
             channels: self.latent,
             kernel: self.kernel,
-            expansion: self.expansion,
+            hidden: self.expansion * self.latent,
             norm_eps: self.norm_eps,
         }
     }

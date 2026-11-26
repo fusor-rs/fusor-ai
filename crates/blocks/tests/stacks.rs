@@ -6,6 +6,7 @@ mod support;
 use std::ops::Range;
 
 use blocks::dit::{self, Dit, Sequences};
+use blocks::hybrid::routed::{self, Routed};
 use blocks::hybrid::{self, AttentionShape, DeltaShape, Gate, HeadNorm, Hybrid};
 use blocks::interleaved::{self, Activation, Interleaved, Mixer, Norms, Window};
 use blocks::lm::{self, Embedding, Lm, Positions, Reader, Rows};
@@ -950,6 +951,92 @@ fn read_hybrid(
         output.extend(read(&state, input, rows));
     }
     output
+}
+
+/// The routed stack's experts in small: four of 64 over a latent of 32, two a row.
+const ROUTED_EXPERTS: routed::Experts = routed::Experts {
+    count: 4,
+    chosen: 2,
+    latent: 32,
+    width: 64,
+};
+
+/// A prompt read to its last row gives that row the bits the read of every row gives it.
+#[test]
+fn routed_stack_reads_a_prompts_last_row_as_it_reads_every_row() {
+    let hidden = DECODER.hidden;
+    let mut weights = Weights::new("routed", 11);
+    let input = weights.floats(ROWS * hidden, 0.0, 1.0);
+    weights.hybrid("routed.layers", &HYBRID);
+    let shape = routed::Shape {
+        stack: hybrid_shape(),
+        dense_layers: 1,
+        experts: ROUTED_EXPERTS,
+        head_norm_eps: EPS,
+    };
+    weights.tensor("routed.queries", &[shape.sources(), hidden], 0.0, 0.5);
+    weights.tensor("routed.norm", &[hidden], 1.0, 0.2);
+    for layer in shape.dense_layers..LAYERS {
+        write_experts(&mut weights, &format!("routed.layers.{layer}"));
+    }
+    let stack = Routed::load(&mut weights.store(DType::Q7b32), "routed", shape)
+        .expect("the bundle holds every tensor the block loads");
+    let positions: Vec<Position> = (0..ROWS).map(Position::uniform).collect();
+    let rows = hybrid::Rows {
+        first: 0,
+        positions: &positions,
+        mask: transformer::Mask::Causal,
+    };
+    let last_row = |to_last: bool| {
+        let team = Team::global();
+        let state = hybrid::State::new(&shape.stack, ROWS);
+        let mut buffers = shape.buffers(ROWS, team.threads());
+        buffers.sources.get_mut()[..ROWS * hidden].copy_from_slice(&input);
+        team.run(|ctx| {
+            if to_last {
+                stack.forward_to_last(ctx, &state, &buffers, &rows);
+            } else {
+                stack.forward(ctx, (&state, &buffers), &rows, &routed::Extras::NONE);
+            }
+        });
+        buffers.hybrid.stack.hidden.read()[(ROWS - 1) * hidden..ROWS * hidden].to_vec()
+    };
+    let (every, last) = (last_row(false), last_row(true));
+    let same = every
+        .iter()
+        .zip(&last)
+        .all(|(one, other)| one.to_bits() == other.to_bits());
+    assert!(same, "the last row differs: {every:?} against {last:?}");
+}
+
+/// A routed layer's latent mixture of experts under `prefix`.
+fn write_experts(weights: &mut Weights, prefix: &str) {
+    let hidden = DECODER.hidden;
+    let routed::Experts {
+        count,
+        latent,
+        width,
+        ..
+    } = ROUTED_EXPERTS;
+    weights.tensor(&format!("{prefix}.router_norm"), &[hidden], 1.0, 0.2);
+    weights.linear(&format!("{prefix}.router"), [count, hidden], Bias::Without);
+    weights.tensor(&format!("{prefix}.router_bias"), &[count], 0.0, 0.1);
+    weights.linear(
+        &format!("{prefix}.latent_down"),
+        [latent, hidden],
+        Bias::Without,
+    );
+    weights.linear(
+        &format!("{prefix}.latent_up"),
+        [hidden, latent],
+        Bias::Without,
+    );
+    for expert in 0..count {
+        let name = |part: &str| format!("{prefix}.experts.{expert}.{part}");
+        weights.linear(&name("gate"), [width, latent], Bias::Without);
+        weights.linear(&name("up"), [width, latent], Bias::Without);
+        weights.linear(&name("down"), [latent, width], Bias::Without);
+    }
 }
 
 /// LFM3's layers in small: gated short convolutions between full and window attention, every

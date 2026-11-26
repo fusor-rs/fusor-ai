@@ -4,7 +4,7 @@ use bundle::{Scope, Store};
 use kernels::ops::{gelu_erf, gelu_tanh_sweep, quick_gelu, rms_norm, silu_sweep};
 use kernels::{Linear, Vector};
 
-use super::{FeedForwardSpec, HeadNorm, LayerSpec, Widths};
+use super::{FeedForwardSpec, HeadNorm, Heads, LayerSpec, Widths};
 use crate::norm::LayerNorm;
 
 pub(crate) enum Norm {
@@ -80,14 +80,14 @@ impl FeedForward {
     }
 
     /// The projection that reads `norm2(hidden)` (the gate's input is the up's too).
-    pub(super) fn first(&self) -> &Linear {
+    pub(crate) fn first(&self) -> &Linear {
         match self {
             FeedForward::Gated { gate, .. } => gate,
             FeedForward::Plain { up, .. } => up,
         }
     }
 
-    pub(super) fn down(&self) -> &Linear {
+    pub(crate) fn down(&self) -> &Linear {
         match self {
             FeedForward::Gated { down, .. } | FeedForward::Plain { down, .. } => down,
         }
@@ -134,14 +134,12 @@ impl Layer {
                 activation,
             },
         };
-        let head_norms = match spec.head_norm {
-            HeadNorm::None => None,
-            HeadNorm::Rms => Some(HeadNorms {
-                query: scope.load("q_norm", heads.head_dim)?,
-                key: scope.load("k_norm", heads.head_dim)?,
-                eps,
-            }),
-        };
+        if spec.head_norm == HeadNorm::RmsPerHead {
+            return Err(bundle::Error::Format(format!(
+                "{prefix}: a layer stack's query heads share their norm"
+            )));
+        }
+        let head_norms = HeadNorms::load(&mut scope, spec.head_norm, &heads, eps)?;
         Ok(Self {
             norm1,
             qkv,
@@ -155,7 +153,41 @@ impl Layer {
 
 /// RMSNorms over each head of the queries and of the keys, `head_dim` wide.
 pub(crate) struct HeadNorms {
+    /// The query heads' weights: `head_dim` shared by every head, or each head's in turn.
     pub(crate) query: Vector,
     pub(crate) key: Vector,
     pub(crate) eps: f32,
+    /// From one query head's weights to the next's: 0 where the heads share them.
+    stride: usize,
+}
+
+impl HeadNorms {
+    /// The norms `norm` names under `scope`, `None` without them.
+    pub(crate) fn load(
+        scope: &mut Scope,
+        norm: HeadNorm,
+        heads: &Heads,
+        eps: f32,
+    ) -> Result<Option<Self>, bundle::Error> {
+        let Heads {
+            heads, head_dim, ..
+        } = *heads;
+        let (query_width, stride) = match norm {
+            HeadNorm::None => return Ok(None),
+            HeadNorm::Rms => (head_dim, 0),
+            HeadNorm::RmsPerHead => (heads * head_dim, head_dim),
+        };
+        Ok(Some(Self {
+            query: scope.load("q_norm", query_width)?,
+            key: scope.load("k_norm", head_dim)?,
+            eps,
+            stride,
+        }))
+    }
+
+    /// Query head `head`'s weights.
+    pub(crate) fn query(&self, head: usize) -> &[f32] {
+        let width = self.key.values().len();
+        &self.query.values()[head * self.stride..][..width]
+    }
 }

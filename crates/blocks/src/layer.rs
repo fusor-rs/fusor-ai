@@ -42,6 +42,13 @@ pub(crate) struct Heads {
 }
 
 impl Heads {
+    /// No heads: the pass of a feed-forward alone.
+    pub(crate) const NONE: Self = Self {
+        heads: 0,
+        kv_heads: 0,
+        head_dim: 0,
+    };
+
     /// Columns of the fused QKV projection: query heads, then key heads, then value heads.
     pub(crate) fn qkv(&self) -> usize {
         (self.heads + 2 * self.kv_heads) * self.head_dim
@@ -295,7 +302,7 @@ fn add_residual(pass: &Pass, linear: &Linear, input: &Input, post: Option<&Norm>
 /// in the cache when the activation sweeps them. The activation follows a block's projection
 /// and is not in its store: there the kernel calls it out of line for every quad, and V8
 /// builds its constants again at every call.
-fn inner(pass: &Pass, norm: &Norm, feed_forward: &FeedForward) {
+pub(crate) fn inner(pass: &Pass, norm: &Norm, feed_forward: &FeedForward) {
     let up_share = &mut pass.buffers.scratch.get(pass.ctx).up_share;
     let input = input(pass, Source::Normed(norm), feed_forward.first());
     let inner = &pass.buffers.inner;

@@ -218,6 +218,13 @@ impl KvCache {
         }
     }
 
+    /// Key head `kv_head` of layer `layer` at `position`, and its value head.
+    pub(crate) fn head(&self, layer: usize, kv_head: usize, position: usize) -> (&[f32], &[f32]) {
+        let at = self.offset(layer, kv_head, position);
+        let span = at..at + self.heads.head_dim;
+        (&self.keys.read()[span.clone()], &self.values.read()[span])
+    }
+
     /// The first `rows` rows' keys and values, to put back with `put_rows`.
     pub(crate) fn copy_rows(&self, rows: usize) -> KvRows {
         assert!(

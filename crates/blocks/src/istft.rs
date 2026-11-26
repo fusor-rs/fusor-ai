@@ -39,11 +39,27 @@ impl Istft {
         self.n_fft() / 2 + 1
     }
 
-    /// The overlap-add of this transform's frames at `hop` intervals.
+    /// The overlap-add of this transform's frames at `hop` intervals, `(n_fft − hop) / 2` samples
+    /// dropped at both ends ("same" padding).
     pub fn overlap_add(&self, hop: usize) -> OverlapAdd {
+        let pad = (self.n_fft() - hop) / 2;
+        self.overlap_add_padded(hop, (pad, self.n_fft() - pad))
+    }
+
+    /// The overlap-add of this transform's frames at `hop` intervals as `torch.istft` with
+    /// `center=True` and a length of `hop` per frame: `n_fft / 2` samples dropped at the start,
+    /// the output ending `n_fft / 2` samples after the last frame's start plus `hop`.
+    pub fn centered_overlap_add(&self, hop: usize) -> OverlapAdd {
+        let pad = self.n_fft() / 2;
+        self.overlap_add_padded(hop, (pad, pad + hop))
+    }
+
+    fn overlap_add_padded(&self, hop: usize, (pad, tail): (usize, usize)) -> OverlapAdd {
         OverlapAdd {
             window: self.window.clone(),
             hop,
+            pad,
+            tail,
             frames: 0,
             sum: Vec::new(),
             envelope: Vec::new(),
@@ -97,6 +113,10 @@ impl Istft {
 pub struct OverlapAdd {
     window: Vec<f32>,
     hop: usize,
+    /// Padded samples dropped before the first output sample.
+    pad: usize,
+    /// Where the output ends, counted from the last frame's start.
+    tail: usize,
     frames: usize,
     sum: Vec<f32>,
     envelope: Vec<f32>,
@@ -145,18 +165,14 @@ impl OverlapAdd {
         let Some(last) = self.frames.checked_sub(1) else {
             return;
         };
-        self.emit(last * self.hop + self.n_fft() - self.pad(), out);
-    }
-
-    fn pad(&self) -> usize {
-        (self.n_fft() - self.hop) / 2
+        self.emit(last * self.hop + self.tail, out);
     }
 
     /// Appends padded samples `[base, limit)` past the leading padding, normalized by the
     /// envelope, and drops them from the buffers.
     fn emit(&mut self, limit: usize, out: &mut Vec<f32>) {
         let take = limit - self.base;
-        let skip = self.pad().saturating_sub(self.base).min(take);
+        let skip = self.pad.saturating_sub(self.base).min(take);
         out.extend((skip..take).map(|i| self.sum[i] / self.envelope[i]));
         self.sum.drain(..take);
         self.envelope.drain(..take);

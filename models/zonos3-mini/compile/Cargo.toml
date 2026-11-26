@@ -1,0 +1,23 @@
+[package]
+name = "fusor-ai-zonos3-mini-compile"
+description = "Compiles the ZONOS3-Mini checkpoint into its bundles: what to keep, renames, folds and the dtype of every tensor."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "zonos3_mini_compile"
+
+[dependencies]
+zonos3-mini.workspace = true
+bundle = { workspace = true, features = ["tokenizer"] }
+serde_json.workspace = true
+base64.workspace = true
+compile.workspace = true
+kernels.workspace = true
+
+[lints]
+workspace = true

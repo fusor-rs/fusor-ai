@@ -1,8 +1,11 @@
 //! PyTorch `torch.save` archives (`.pth`) of a state dict read as checkpoints: the pickle
 //! `<archive>/data.pkl` maps each tensor's name to `torch._utils._rebuild_tensor_v2(storage,
 //! offset, size, stride, …)`, its storage a persistent id `('storage', <dtype>Storage, key,
-//! location, numel)` naming the member `<archive>/data/<key>`, stored uncompressed. Only
-//! contiguous float tensors are read, through the pickle opcodes `torch.save` writes for them.
+//! location, numel)` naming the member `<archive>/data/<key>`, stored uncompressed. Float and int64
+//! tensors are read, through the pickle opcodes `torch.save` writes for them; a strided one (a
+//! convolution saved channels-last) is gathered into a contiguous copy after the archive.
+//! A training checkpoint's nested dicts are read too: a tensor under `{"a": {"b": t}}` is named
+//! `a.b`, and the values beside the tensors (steps, configs) are skipped.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -14,10 +17,11 @@ const PICKLE_MEMBER: &str = "/data.pkl";
 const DATA_MEMBER: &str = "/data/";
 const STORAGE_KIND: &str = "storage";
 const STORAGE_SUFFIX: &str = "Storage";
-const STORAGE_DTYPES: [(&str, Dtype); 3] = [
+const STORAGE_DTYPES: [(&str, Dtype); 4] = [
     ("BFloat16", Dtype::Bf16),
     ("Float", Dtype::F32),
     ("Half", Dtype::F16),
+    ("Long", Dtype::I64),
 ];
 const ORDERED_DICT: (&str, &str) = ("collections", "OrderedDict");
 const REBUILD_TENSOR: (&str, &str) = ("torch._utils", "_rebuild_tensor_v2");
@@ -41,7 +45,11 @@ mod opcode {
     pub(super) const TUPLE1: u8 = 0x85;
     pub(super) const TUPLE2: u8 = 0x86;
     pub(super) const TUPLE3: u8 = 0x87;
+    pub(super) const NEWTRUE: u8 = 0x88;
     pub(super) const NEWFALSE: u8 = 0x89;
+    pub(super) const BINFLOAT: u8 = b'G';
+    pub(super) const EMPTY_LIST: u8 = b']';
+    pub(super) const APPENDS: u8 = b'e';
     pub(super) const BINPERSID: u8 = b'Q';
     pub(super) const REDUCE: u8 = b'R';
     pub(super) const SETITEM: u8 = b's';
@@ -50,8 +58,18 @@ mod opcode {
     pub(super) const STOP: u8 = b'.';
 }
 
-/// Every tensor of the archive `bytes`: its name, dtype, shape and byte range in `bytes`.
-pub(crate) fn tensors(bytes: &[u8]) -> Result<HashMap<String, Entry>, Error> {
+/// Every tensor of the archive `bytes`: its name, dtype, shape and byte range in `bytes`, the
+/// strided ones' contiguous copies appended to `bytes`.
+pub(crate) fn tensors(bytes: &mut Vec<u8>) -> Result<HashMap<String, Entry>, Error> {
+    let mut gathered = Vec::new();
+    let entries = read_entries(bytes, &mut gathered)?;
+    bytes.extend(gathered);
+    Ok(entries)
+}
+
+/// The tensors of the archive `bytes`, the strided ones gathered into `gathered`, which follows
+/// `bytes`.
+fn read_entries(bytes: &[u8], gathered: &mut Vec<u8>) -> Result<HashMap<String, Entry>, Error> {
     let members = npz::entries(bytes)?;
     let (prefix, pickle) = members
         .iter()
@@ -71,22 +89,36 @@ pub(crate) fn tensors(bytes: &[u8]) -> Result<HashMap<String, Entry>, Error> {
     let Value::Dict(state) = Machine::default().run(&mut reader)? else {
         return Err(Error::Format("the pickle is not a state dict".into()));
     };
-    state
+    let mut found = Vec::new();
+    flatten(state, "", &mut found);
+    found
         .into_iter()
-        .map(|item| {
-            let (Value::Str(name), Value::Tensor(tensor)) = item else {
-                return Err(Error::Format(
-                    "the state dict holds more than tensors".into(),
-                ));
-            };
+        .map(|(name, tensor)| {
             let member = format!("{prefix}{DATA_MEMBER}{}", tensor.key);
             let member = by_name
                 .get(member.as_str())
                 .ok_or_else(|| Error::Format(format!("{name}: no member {member}")))?;
-            let entry = tensor.entry(member.stored(bytes)?, &name)?;
+            let storage = (bytes, member.stored(bytes)?);
+            let entry = tensor.entry(storage, &name, gathered)?;
             Ok((name, entry))
         })
         .collect()
+}
+
+/// The tensors of `dict` and of the dicts nested in it, named by their keys joined with `.`
+/// after `prefix`; other values are skipped.
+fn flatten(dict: Vec<(Value, Value)>, prefix: &str, found: &mut Vec<(String, Tensor)>) {
+    for (key, value) in dict {
+        let Value::Str(key) = key else {
+            continue;
+        };
+        let name = format!("{prefix}{key}");
+        match value {
+            Value::Tensor(tensor) => found.push((name, tensor)),
+            Value::Dict(nested) => flatten(nested, &format!("{name}."), found),
+            _ => {}
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -135,11 +167,52 @@ impl Tensor {
         })
     }
 
-    /// The checkpoint entry of this tensor, in a member stored at `member` in the archive.
-    fn entry(self, member: Range<usize>, name: &str) -> Result<Entry, Error> {
+    /// The checkpoint entry of this tensor, in a member stored at `member` of `bytes`; a strided
+    /// tensor's elements are gathered in order onto `gathered`, which follows `bytes`.
+    fn entry(
+        self,
+        (bytes, member): (&[u8], Range<usize>),
+        name: &str,
+        gathered: &mut Vec<u8>,
+    ) -> Result<Entry, Error> {
+        let size = self
+            .dtype
+            .size()
+            .ok_or_else(|| Error::Format(format!("{name}: {:?} is not read", self.dtype)))?;
+        let elements: usize = self.shape.iter().product();
+        let last = self.offset
+            + self
+                .shape
+                .iter()
+                .zip(&self.stride)
+                .map(|(&dim, &step)| dim.saturating_sub(1) * step)
+                .sum::<usize>();
+        if member.start + (last + 1) * size > member.end && elements > 0 {
+            return Err(Error::Format(format!(
+                "{name}: past the end of its storage"
+            )));
+        }
+        let data_offsets = if self.contiguous() {
+            let start = member.start + self.offset * size;
+            [start, start + elements * size]
+        } else {
+            let start = bytes.len() + gathered.len();
+            for index in 0..elements {
+                let at = member.start + self.element(index) * size;
+                gathered.extend_from_slice(&bytes[at..at + size]);
+            }
+            [start, start + elements * size]
+        };
+        Ok(Entry {
+            dtype: self.dtype,
+            shape: self.shape,
+            data_offsets,
+        })
+    }
+
+    fn contiguous(&self) -> bool {
         let mut expected = 1;
-        let contiguous = self
-            .shape
+        self.shape
             .iter()
             .zip(&self.stride)
             .rev()
@@ -147,26 +220,18 @@ impl Tensor {
                 let fits = size == 1 || step == expected;
                 expected *= size;
                 fits
-            });
-        if !contiguous {
-            return Err(Error::Format(format!("{name}: not contiguous")));
+            })
+    }
+
+    /// The storage index of the `index`th element in row-major order.
+    fn element(&self, index: usize) -> usize {
+        let mut rest = index;
+        let mut at = self.offset;
+        for (&dim, &step) in self.shape.iter().zip(&self.stride).rev() {
+            at += rest % dim * step;
+            rest /= dim;
         }
-        let size = self
-            .dtype
-            .size()
-            .ok_or_else(|| Error::Format(format!("{name}: {:?} is not read", self.dtype)))?;
-        let start = member.start + self.offset * size;
-        let end = start + self.shape.iter().product::<usize>() * size;
-        if end > member.end {
-            return Err(Error::Format(format!(
-                "{name}: past the end of its storage"
-            )));
-        }
-        Ok(Entry {
-            dtype: self.dtype,
-            shape: self.shape,
-            data_offsets: [start, end],
-        })
+        at
     }
 }
 
@@ -175,6 +240,9 @@ enum Value {
     Int(i64),
     Str(String),
     Tuple(Vec<Value>),
+    List(Vec<Value>),
+    /// A float, skipped with the other values beside the tensors.
+    Float,
     Dict(Vec<(Value, Value)>),
     Global(String, String),
     Storage(Storage),
@@ -288,6 +356,12 @@ impl Machine {
                 self.stack.push(Value::Int(i64::from(value)));
             }
             opcode::NEWFALSE => self.stack.push(Value::Int(0)),
+            opcode::NEWTRUE => self.stack.push(Value::Int(1)),
+            opcode::BINFLOAT => {
+                reader.array::<8>()?;
+                self.stack.push(Value::Float);
+            }
+            opcode::EMPTY_LIST => self.stack.push(Value::List(Vec::new())),
             other => self.operate(other)?,
         }
         Ok(())
@@ -310,6 +384,7 @@ impl Machine {
                 self.dict()?.push((key, value));
             }
             opcode::SETITEMS => self.set_items()?,
+            opcode::APPENDS => self.appends()?,
             opcode::BUILD => {
                 self.pop()?;
             }
@@ -362,6 +437,21 @@ impl Machine {
                 "pickle sets an item of what is not a dict".into(),
             )),
         }
+    }
+
+    fn appends(&mut self) -> Result<(), Error> {
+        let mark = self.marks.pop().ok_or_else(corrupt)?;
+        if mark > self.stack.len() {
+            return Err(corrupt());
+        }
+        let items = self.stack.split_off(mark);
+        match self.stack.last_mut() {
+            Some(Value::List(list)) => list.extend(items),
+            _ => {
+                return Err(Error::Format("pickle appends to what is not a list".into()));
+            }
+        }
+        Ok(())
     }
 
     fn set_items(&mut self) -> Result<(), Error> {

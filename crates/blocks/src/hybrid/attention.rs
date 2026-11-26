@@ -15,7 +15,7 @@ use std::ops::Range;
 
 use bundle::{Scope, Store};
 use kernels::ops::{rms_norm, rope_half, sigmoid};
-use kernels::{Input, Linear, QUAD, Vector};
+use kernels::{Input, Linear, QUAD};
 
 use crate::layer::{HeadNorm, HeadNorms, Heads, Pass, Scratch};
 use crate::rotary::{Position, Rotary, Rotation};
@@ -121,14 +121,7 @@ impl Weights {
         }
         let mut scope = Scope::new(store, prefix);
         let width = shape.heads * shape.head_dim;
-        let norms = match shape.head_norm {
-            HeadNorm::None => None,
-            HeadNorm::Rms => Some(HeadNorms {
-                query: scope.load("q_norm", shape.head_dim)?,
-                key: scope.load("k_norm", shape.head_dim)?,
-                eps,
-            }),
-        };
+        let norms = HeadNorms::load(&mut scope, shape.head_norm, &shape.heads(), eps)?;
         Ok(Self {
             qkv: scope.load("qkv", [shape.qkv(), hidden])?,
             norms,
@@ -206,10 +199,13 @@ impl Weights {
                 let at = row * width + start;
                 let head = buffers.qkv.part(at..at + head_dim);
                 match self.role(start / head_dim) {
-                    Role::Query => self.position(|norms| &norms.query, head, scratch),
+                    Role::Query => {
+                        let unit = start / head_dim;
+                        self.position(|norms| norms.query(unit), head, scratch);
+                    }
                     Role::Gate => head.iter_mut().for_each(|gate| *gate = sigmoid(*gate)),
                     Role::Key(unit) => {
-                        self.position(|norms| &norms.key, head, scratch);
+                        self.position(|norms| norms.key.values(), head, scratch);
                         call.cache.keep(call.slot, unit, position, head);
                     }
                     Role::Value(unit) => call.cache.keep(call.slot, unit, position, head),
@@ -242,13 +238,13 @@ impl Weights {
     /// its first `rotary_dim` elements.
     fn position(
         &self,
-        weight: impl Fn(&HeadNorms) -> &Vector,
+        weight: impl Fn(&HeadNorms) -> &[f32],
         head: &mut [f32],
         scratch: &mut Scratch,
     ) {
         if let Some(norms) = &self.norms {
             scratch.head.copy_from_slice(head);
-            rms_norm(&scratch.head, weight(norms).values(), norms.eps, head);
+            rms_norm(&scratch.head, weight(norms), norms.eps, head);
         }
         rope_half(
             &mut head[..self.shape.rotary_dim],
@@ -282,7 +278,7 @@ impl Weights {
 
     /// Query head `head`'s gates in a row of the projection: one per element, one for all, or
     /// none.
-    fn gates<'row>(&self, row: &'row [f32], head: usize) -> &'row [f32] {
+    pub(super) fn gates<'row>(&self, row: &'row [f32], head: usize) -> &'row [f32] {
         let Shape {
             heads, head_dim, ..
         } = self.shape;

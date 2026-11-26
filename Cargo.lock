@@ -1028,6 +1028,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "fusor-ai-zonos3-mini"
+version = "0.1.5"
+dependencies = [
+ "fusor-ai-blocks",
+ "fusor-ai-bundle",
+ "fusor-ai-kernels",
+ "fusor-ai-media",
+ "fusor-ai-team",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "fusor-ai-zonos3-mini-compile"
+version = "0.1.5"
+dependencies = [
+ "base64",
+ "fusor-ai-bundle",
+ "fusor-ai-compile",
+ "fusor-ai-kernels",
+ "fusor-ai-zonos3-mini",
+ "serde_json",
+]
+
+[[package]]
 name = "futures-core"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2290,6 +2315,31 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[package]]
+name = "zonos3-mini-cli"
+version = "0.1.5"
+dependencies = [
+ "anyhow",
+ "clap",
+ "fusor-ai-bundle",
+ "fusor-ai-compile",
+ "fusor-ai-harness",
+ "fusor-ai-zonos3-mini",
+ "fusor-ai-zonos3-mini-compile",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "zonos3-mini-runtime"
+version = "0.1.5"
+dependencies = [
+ "fusor-ai-runtime",
+ "fusor-ai-zonos3-mini",
+ "serde_json",
+ "wasm-bindgen",
+]
 
 [[package]]
 name = "zune-core"

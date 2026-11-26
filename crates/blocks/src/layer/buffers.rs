@@ -18,7 +18,7 @@ pub struct Buffers {
     pub(super) angles: SharedBuf,
     pub(crate) attention: SharedBuf,
     /// The feed-forward's inner activations.
-    pub(super) inner: SharedBuf,
+    pub(crate) inner: SharedBuf,
     /// A projection's input as `prepare` leaves it: the normed rows for f32 weights (a buffer
     /// read as it is needs no copy), else the rows quantized for the weights' format.
     pub(super) normed: SharedBuf,
@@ -51,6 +51,18 @@ pub(crate) struct Widths {
     /// Columns of the token mixer's input projection: `heads.qkv()` for attention.
     pub(crate) mixer: usize,
     pub(crate) feed_forward: usize,
+}
+
+impl Widths {
+    /// A feed-forward's alone, `feed_forward` wide over rows of `hidden`: no attention.
+    pub(crate) fn feed_forward(hidden: usize, feed_forward: usize) -> Self {
+        Self {
+            hidden,
+            heads: Heads::NONE,
+            mixer: 0,
+            feed_forward,
+        }
+    }
 }
 
 impl Buffers {

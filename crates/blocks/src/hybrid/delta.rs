@@ -148,7 +148,12 @@ impl Weights {
     pub(super) fn mix(&self, pass: &Pass, input: &Input, call: &Call) {
         let width = self.shape.input();
         let qkv = &pass.buffers.qkv;
-        let cols = pass.ctx.split(width, COLUMN_ALIGN);
+        // The split pads a width short of whole column units and clamps the share, so that the
+        // gates past the last whole unit are projected too.
+        let padded = pass
+            .ctx
+            .split(width.next_multiple_of(COLUMN_ALIGN), COLUMN_ALIGN);
+        let cols = padded.start.min(width)..padded.end.min(width);
         self.input.project_quads(input, cols, |row, first, values| {
             let at = row * width + first;
             qkv.part(at..at + QUAD).copy_from_slice(&values);

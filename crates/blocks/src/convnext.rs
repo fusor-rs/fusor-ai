@@ -1,6 +1,7 @@
-//! Code2Wav's ConvNeXt block: a depthwise causal conv, a LayerNorm over the channels, a
-//! feed-forward of `expansion` times the channels with an exact GELU, and the block's input
-//! added back. The compiler folds the block's `gamma` into the feed-forward's last layer.
+//! A causal ConvNeXt block (Code2Wav's; ZONOS3's codec heads): a depthwise causal conv, a
+//! LayerNorm over the channels, a feed-forward `hidden` wide with an exact GELU, and the block's
+//! input added back. A checkpoint's `gamma` is folded into the feed-forward's last layer by its
+//! compiler.
 //!
 //! Tensors under a prefix `p`: `p.depthwise` (`[channels, kernel]`, each channel's taps, oldest
 //! first), `p.depthwise_bias`, the LayerNorm `p.norm`, and the linears `p.up` and `p.down`.
@@ -13,18 +14,18 @@ use team::{Ctx, PerThread, SharedBuf};
 
 use crate::norm::LayerNorm;
 
-#[derive(Debug, Clone, Copy)]
-pub(super) struct Shape {
-    pub(super) channels: usize,
-    pub(super) kernel: usize,
-    /// The feed-forward's width over the channels.
-    pub(super) expansion: usize,
-    pub(super) norm_eps: f32,
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Shape {
+    pub channels: usize,
+    pub kernel: usize,
+    /// The feed-forward's inner width.
+    pub hidden: usize,
+    pub norm_eps: f32,
 }
 
-pub(super) struct ConvNext {
+pub struct ConvNext {
     channels: usize,
-    expansion: usize,
+    hidden: usize,
     /// `[kernel, channels]`: tap `j` of every channel, contiguous.
     taps: Vec<f32>,
     bias: Vector,
@@ -41,7 +42,7 @@ impl Load for ConvNext {
         let Shape {
             channels,
             kernel,
-            expansion,
+            hidden,
             norm_eps,
         } = shape;
         let mut scope = Scope::new(store, prefix);
@@ -53,19 +54,19 @@ impl Load for ConvNext {
             .collect();
         Ok(Self {
             channels,
-            expansion,
+            hidden,
             taps,
             bias: scope.load("depthwise_bias", channels)?,
             norm: scope.load("norm", channels)?,
-            up: scope.load("up", [expansion * channels, channels])?,
-            down: scope.load("down", [channels, expansion * channels])?,
+            up: scope.load("up", [hidden, channels])?,
+            down: scope.load("down", [channels, hidden])?,
             norm_eps,
         })
     }
 }
 
 /// The activations of a call of up to `rows` rows, which every block of a stream shares.
-pub(super) struct Buffers {
+pub struct Buffers {
     depthwise: SharedBuf,
     normed: SharedBuf,
     hidden: SharedBuf,
@@ -73,16 +74,14 @@ pub(super) struct Buffers {
 }
 
 impl Buffers {
-    pub(super) fn new(shape: &Shape, rows: usize, threads: usize) -> Self {
+    pub fn new(shape: &Shape, rows: usize, threads: usize) -> Self {
         let Shape {
-            channels,
-            expansion,
-            ..
+            channels, hidden, ..
         } = *shape;
         Self {
             depthwise: SharedBuf::new(rows * channels),
             normed: SharedBuf::new(rows * channels),
-            hidden: SharedBuf::new(rows * expansion * channels),
+            hidden: SharedBuf::new(rows * hidden),
             patches: PerThread::new(threads, Patches::default),
         }
     }
@@ -90,17 +89,17 @@ impl Buffers {
 
 /// One block's call: `rows` rows of `input` after the `history` of its rows, the result into
 /// `target`.
-pub(super) struct Call<'call> {
-    pub(super) history: &'call SharedBuf,
-    pub(super) input: &'call SharedBuf,
-    pub(super) target: &'call SharedBuf,
-    pub(super) rows: usize,
+pub struct Call<'call> {
+    pub history: &'call SharedBuf,
+    pub input: &'call SharedBuf,
+    pub target: &'call SharedBuf,
+    pub rows: usize,
 }
 
 impl ConvNext {
     /// Inside a team run, four phases with barriers between them; the caller barriers before
     /// `target` is read.
-    pub(super) fn forward(&self, ctx: &Ctx, buffers: &Buffers, call: &Call) {
+    pub fn forward(&self, ctx: &Ctx, buffers: &Buffers, call: &Call) {
         self.depthwise(ctx, buffers, call);
         ctx.barrier();
         self.normalize(ctx, buffers, call.rows);
@@ -146,7 +145,7 @@ impl ConvNext {
     }
 
     fn expand(&self, ctx: &Ctx, buffers: &Buffers, rows: usize) {
-        let width = self.expansion * self.channels;
+        let width = self.hidden;
         let patches = buffers.patches.get(ctx);
         let input = (buffers.normed.read(), rows);
         project_rows(ctx, &self.up, input, patches, |row, col, value| {

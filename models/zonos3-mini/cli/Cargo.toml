@@ -1,0 +1,28 @@
+[package]
+name = "zonos3-mini-cli"
+description = "The native ZONOS3-Mini host: compile the checkpoint, speak, benchmark, check parity with the goldens."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "zonos3-mini"
+path = "src/main.rs"
+doc = false
+
+[dependencies]
+zonos3-mini = { workspace = true, features = ["threads"] }
+zonos3-mini-compile.workspace = true
+harness.workspace = true
+bundle.workspace = true
+compile.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+
+[lints]
+workspace = true

@@ -1,6 +1,6 @@
-//! NumPy `.npz` archives read as checkpoints: each `.npy` array by name, little-endian f32, i64 or
-//! u64, C order. The zip is read through its central directory (zip64 sizes and offsets included),
-//! each member stored or deflated.
+//! NumPy `.npz` archives read as checkpoints: each `.npy` array by name, little-endian f32, i32,
+//! i64 or u64, C order; and lone `.npy` files. The zip is read through its central directory
+//! (zip64 sizes and offsets included), each member stored or deflated.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -33,6 +33,7 @@ pub struct Array {
 #[derive(Debug, Clone)]
 pub enum Values {
     F32(Vec<f32>),
+    I32(Vec<i32>),
     I64(Vec<i64>),
     U64(Vec<u64>),
 }
@@ -52,6 +53,12 @@ pub fn read_npz(path: &Path) -> Result<HashMap<String, Array>, Error> {
                 .collect()
         })
         .map_err(in_file)
+}
+
+/// The array of the `.npy` file at `path`.
+pub fn read_npy(path: &Path) -> Result<Array, Error> {
+    let bytes = std::fs::read(path).map_err(Error::io(path))?;
+    array(&bytes).map_err(|error| Error::Format(format!("{}: {error}", path.display())))
 }
 
 /// A member of the archive, as its central directory entry describes it.
@@ -199,6 +206,7 @@ fn array(npy: &[u8]) -> Result<Array, Error> {
     let shape = shape(&header)?;
     let values = match descr(&header)? {
         "<f4" => Values::F32(words(data, f32::from_le_bytes)),
+        "<i4" => Values::I32(words(data, i32::from_le_bytes)),
         "<i8" => Values::I64(words(data, i64::from_le_bytes)),
         "<u8" => Values::U64(words(data, u64::from_le_bytes)),
         other => return Err(Error::Format(format!("dtype {other} unread"))),

@@ -13,6 +13,8 @@ mod causal;
 pub mod code2wav;
 pub mod codec;
 pub mod conformer;
+pub mod convnext;
+pub mod dac;
 pub mod depth;
 pub mod dit;
 pub mod dpm;
@@ -39,6 +41,7 @@ pub mod unet;
 pub mod vae;
 pub mod video;
 pub mod vit;
+pub mod w2v_bert;
 pub mod wan_dit;
 pub mod wan_vae;
 

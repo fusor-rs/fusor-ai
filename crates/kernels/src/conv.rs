@@ -15,6 +15,10 @@
 //! `[outputs, window · kernel² · inputs]` matrix, columns frame-major, then tap-major, each tap's
 //! inputs contiguous.
 //!
+//! `CausalConv1d` convolves a sequence of rows: output row `t` reads `window` input rows
+//! `dilation` apart, the newest the input's row `t + (window − 1) · dilation` (the input begins
+//! with its history), through one `[outputs, window · inputs]` matrix, oldest tap first.
+//!
 //! `Depthwise2d` convolves each channel alone (in f32), by output pixels.
 //!
 //! `project_rows` and the convolutions give each thread whole rows when there are at least as
@@ -219,6 +223,11 @@ impl Depthwise2d {
 enum Rows<'input> {
     /// Consecutive rows of the matrix's width.
     Dense(&'input [f32]),
+    /// A causal 1-D convolution's windows over `input`.
+    Spaced {
+        spaced: Spaced,
+        input: &'input [f32],
+    },
     /// A convolution's windows over `images`.
     Windows {
         windows: Windows,
@@ -307,22 +316,67 @@ impl Windows {
     }
 }
 
-/// The pixels one thread's windows read, in int8: `pixels` of each image from `first_image` on.
+/// A causal 1-D convolution's windows: output row `t` reads input rows `t + j · dilation` for
+/// `j < window`, `channels` values each.
+#[derive(Clone, Copy)]
+struct Spaced {
+    window: usize,
+    dilation: usize,
+    channels: usize,
+}
+
+impl Spaced {
+    /// The input row under every tap of the windows of output rows `rows`, in the order of the
+    /// matrix's columns.
+    fn taps(self, rows: Range<usize>) -> impl Iterator<Item = usize> {
+        rows.flat_map(move |row| (0..self.window).map(move |tap| row + tap * self.dilation))
+    }
+
+    /// The input rows the windows of output rows `rows`, at least one, read.
+    fn band(self, rows: &Range<usize>) -> Range<usize> {
+        rows.start..rows.end + (self.window - 1) * self.dilation
+    }
+}
+
+/// The rows one thread's windows read, in int8.
 struct Band<'rows> {
     rows: Quantized<'rows>,
-    windows: Windows,
-    first_image: usize,
-    pixels: Range<usize>,
+    reach: Reach,
+}
+
+/// Where a band's rows lie in its input.
+enum Reach {
+    /// `pixels` of each image from `first_image` on.
+    Images {
+        windows: Windows,
+        first_image: usize,
+        pixels: Range<usize>,
+    },
+    /// The input rows from `first` on.
+    Rows { spaced: Spaced, first: usize },
 }
 
 impl Band<'_> {
-    /// The windows of output pixels `range`, end to end in `out`.
+    /// The windows of output rows `range`, end to end in `out`.
     fn chunk<'out>(&self, range: Range<usize>, out: &'out mut QuantizedRows) -> Input<'out> {
-        let taps = self.windows.taps(range).map(|tap| {
-            let (image, pixel) = tap?;
-            Some((image - self.first_image) * self.pixels.len() + pixel - self.pixels.start)
-        });
-        Input::Quant(out.gather(&self.rows, self.windows.channels, taps))
+        let quantized = match &self.reach {
+            Reach::Images {
+                windows,
+                first_image,
+                pixels,
+            } => {
+                let taps = windows.taps(range).map(|tap| {
+                    let (image, pixel) = tap?;
+                    Some((image - first_image) * pixels.len() + pixel - pixels.start)
+                });
+                out.gather(&self.rows, windows.channels, taps)
+            }
+            Reach::Rows { spaced, first } => {
+                let taps = spaced.taps(range).map(|row| Some(row - first));
+                out.gather(&self.rows, spaced.channels, taps)
+            }
+        };
+        Input::Quant(quantized)
     }
 }
 
@@ -504,6 +558,83 @@ impl CausalConv3d {
     }
 }
 
+/// The dimensions of one `CausalConv1d`: `inputs` channels to `outputs` over `window` taps
+/// `dilation` rows apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DilatedShape {
+    pub inputs: usize,
+    pub outputs: usize,
+    pub window: usize,
+    pub dilation: usize,
+}
+
+impl DilatedShape {
+    /// The `[rows, cols]` of the convolution's matrix.
+    pub fn matrix(&self) -> [usize; 2] {
+        [self.outputs, self.window * self.inputs]
+    }
+}
+
+/// A causal convolution over a sequence of rows, at stride 1: output row `t` reads `window`
+/// input rows `dilation` apart, from the input's row `t` on.
+pub struct CausalConv1d {
+    linear: Linear,
+    window: usize,
+    dilation: usize,
+}
+
+impl CausalConv1d {
+    /// # Errors
+    /// When the weights' columns are not `window` taps of whole inputs.
+    pub fn new(linear: Linear, window: usize, dilation: usize) -> Result<Self, Error> {
+        let cols = linear.matrix().cols;
+        if window == 0 || dilation == 0 || !cols.is_multiple_of(window) {
+            return Err(Error::Format(format!(
+                "a convolution of {cols} columns over {window} taps {dilation} apart"
+            )));
+        }
+        Ok(Self {
+            linear,
+            window,
+            dilation,
+        })
+    }
+
+    pub fn outputs(&self) -> usize {
+        self.linear.matrix().rows
+    }
+
+    pub fn inputs(&self) -> usize {
+        self.linear.matrix().cols / self.window
+    }
+
+    /// The input rows before the first output row's newest: its history.
+    pub fn history(&self) -> usize {
+        (self.window - 1) * self.dilation
+    }
+
+    /// `store(row, channel, value)` of `rows` output rows plus the bias, for this thread's share:
+    /// `input` holds `history()` rows, then the rows (`inputs()` values each).
+    pub fn forward(
+        &self,
+        ctx: &Ctx,
+        (input, rows): (&[f32], usize),
+        patches: &mut Patches,
+        store: impl FnMut(usize, usize, f32),
+    ) {
+        let channels = self.inputs();
+        let source = Rows::Spaced {
+            spaced: Spaced {
+                window: self.window,
+                dilation: self.dilation,
+                channels,
+            },
+            input: &input[..(self.history() + rows) * channels],
+        };
+        project_chunks(ctx, &self.linear, (&source, rows), patches, store);
+    }
+}
+
 impl Rows<'_> {
     /// Rows `range`, gathered into `out` unless they lie in the input as they are.
     fn chunk<'out>(
@@ -514,6 +645,14 @@ impl Rows<'_> {
     ) -> &'out [f32] {
         let (windows, images) = match self {
             Rows::Dense(values) => return &values[range.start * width..range.end * width],
+            Rows::Spaced { spaced, input } => {
+                let channels = spaced.channels;
+                out.clear();
+                for row in spaced.taps(range) {
+                    out.extend_from_slice(&input[row * channels..(row + 1) * channels]);
+                }
+                return out;
+            }
             Rows::Windows { windows, images } => (windows, images),
         };
         let channels = windows.channels;
@@ -536,14 +675,32 @@ impl Rows<'_> {
         rows: &Range<usize>,
         out: &'out mut QuantizedRows,
     ) -> Option<Band<'out>> {
-        let Rows::Windows { windows, images } = self else {
-            return None;
-        };
         let MatrixStorage::Quant { format, .. } = weights.storage else {
             return None;
         };
+        if rows.is_empty() {
+            return None;
+        }
+        let (windows, images) = match self {
+            Rows::Dense(_) => return None,
+            Rows::Spaced { spaced, input } => {
+                if !spaced.channels.is_multiple_of(format.group()) {
+                    return None;
+                }
+                let band = spaced.band(rows);
+                let values = &input[band.start * spaced.channels..band.end * spaced.channels];
+                return Some(Band {
+                    rows: out.quantize(format, std::iter::once(values)),
+                    reach: Reach::Rows {
+                        spaced: *spaced,
+                        first: band.start,
+                    },
+                });
+            }
+            Rows::Windows { windows, images } => (windows, images),
+        };
         let channels = windows.channels;
-        if rows.is_empty() || !channels.is_multiple_of(format.group()) {
+        if !channels.is_multiple_of(format.group()) {
             return None;
         }
         let (band_images, pixels) = windows.band(rows);
@@ -551,9 +708,11 @@ impl Rows<'_> {
         let image = |index| &images.image(index, windows.grid.area() * channels)[values.clone()];
         Some(Band {
             rows: out.quantize(format, band_images.clone().map(image)),
-            windows: *windows,
-            first_image: band_images.start,
-            pixels,
+            reach: Reach::Images {
+                windows: *windows,
+                first_image: band_images.start,
+                pixels,
+            },
         })
     }
 }
@@ -609,7 +768,7 @@ fn project_chunks(
 mod tests {
     use team::{SharedBuf, Team};
 
-    use super::{CausalConv3d, Conv2d, Grid, Patches};
+    use super::{CausalConv1d, CausalConv3d, Conv2d, Grid, Patches};
     use crate::linear::Linear;
     use crate::tensor::{DType, Table, Tensor, Vector};
 
@@ -697,5 +856,42 @@ mod tests {
             });
         });
         assert_eq!(got.read(), [503.5, 705.5]);
+    }
+
+    /// Three taps two rows apart over 32 channels, after 4 rows of history: tap 0's channel 0
+    /// weighted 1 and tap 2's 100, with a bias of 0.5, over rows whose channel 0 is 1, 2, … and the
+    /// rest zero; f32 weights, and 7-bit ones that read each input row quantized once.
+    #[test]
+    fn dilated_taps_read_rows_dilation_apart_from_the_history_on() {
+        let (window, dilation, channels) = (3, 2, 32);
+        let mut weights = vec![0.0; window * channels];
+        weights[0] = 1.0;
+        weights[2 * channels] = 100.0;
+        let input: Vec<f32> = (0..7 * channels)
+            .map(|at| {
+                if at % channels == 0 {
+                    (at / channels + 1) as f32
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        for dtype in [DType::F32, DType::Q7b32] {
+            let weight = Tensor::encode(dtype, vec![1, window * channels], &weights).unwrap();
+            let bias = Tensor::encode(DType::F32, vec![1], &[0.5]).unwrap();
+            let bias = Vector::new(bias).unwrap();
+            let linear = Linear::new(Table::new(weight).unwrap(), Some(bias)).unwrap();
+            let conv = CausalConv1d::new(linear, window, dilation).unwrap();
+            let got = SharedBuf::new(3);
+            Team::global().run(|ctx| {
+                let mut patches = Patches::default();
+                conv.forward(ctx, (&input, 3), &mut patches, |row, _, value| {
+                    got.set(row, value);
+                });
+            });
+            for (got, want) in got.read().iter().zip([501.5, 602.5, 703.5]) {
+                assert!((got - want).abs() < 1e-3, "{dtype:?}: {got} for {want}");
+            }
+        }
     }
 }

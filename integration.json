@@ -925,5 +925,76 @@
     "outputs": [
       ".rgba"
     ]
+  },
+  "zonos3-mini": {
+    "product": "zonos3-mini-wasm",
+    "goldens": [
+      {
+        "file": "fixtures/goldens/golden_f32_reference_en.safetensors",
+        "url": "https://huggingface.co/datasets/fusorlabs/fusor-ai-goldens/resolve/main/zonos3-mini/golden_f32_reference_en.safetensors",
+        "sha256": "sha256:b8f1ed74740a5adf7dec14e83cd4712ce75b1eb915bdd00f14737a6d9b31b43f"
+      },
+      {
+        "file": "fixtures/goldens/golden_f32_embedding_en.safetensors",
+        "url": "https://huggingface.co/datasets/fusorlabs/fusor-ai-goldens/resolve/main/zonos3-mini/golden_f32_embedding_en.safetensors",
+        "sha256": "sha256:a72a12f87e9855d5108e38108c5ad5f0e0deb10d6109e51001e9b592e3907706"
+      },
+      {
+        "file": "fixtures/goldens/golden_f32_cfg_fr.safetensors",
+        "url": "https://huggingface.co/datasets/fusorlabs/fusor-ai-goldens/resolve/main/zonos3-mini/golden_f32_cfg_fr.safetensors",
+        "sha256": "sha256:96ba69d811354d1e07ad7e526c8b2fa638d4cab4688fe5af6576f421037075b7"
+      },
+      {
+        "file": "fixtures/goldens/golden_f32_steered_en.safetensors",
+        "url": "https://huggingface.co/datasets/fusorlabs/fusor-ai-goldens/resolve/main/zonos3-mini/golden_f32_steered_en.safetensors",
+        "sha256": "sha256:fab634e4dbfdd92ccf138b0da4cfcc99e0029dc4bdabcfc847deeabf524a0d1d"
+      },
+      {
+        "file": "fixtures/goldens/golden_f32_laci_replay.safetensors",
+        "url": "https://huggingface.co/datasets/fusorlabs/fusor-ai-goldens/resolve/main/zonos3-mini/golden_f32_laci_replay.safetensors",
+        "sha256": "sha256:7b2954d6377c03065f7798bc5d3e77a35c19b49b1b226458555286db40e873fa"
+      },
+      {
+        "file": "fixtures/goldens/golden_f32_encode.safetensors",
+        "url": "https://huggingface.co/datasets/fusorlabs/fusor-ai-goldens/resolve/main/zonos3-mini/golden_f32_encode.safetensors",
+        "sha256": "sha256:31d83de4bd9936e78c3539755b483fd13cb5275f0821c757c7b7c26ab53f185e"
+      }
+    ],
+    "build": [
+      "just model",
+      "just asr",
+      "rm -rf dist/model-f32",
+      "target/release/zonos3-mini compile .cache/checkpoint dist/model-f32 --profile f32",
+      "cd vendor/fusor-ai/packages/e2e && npm ci --no-audit --no-fund --silent && npx playwright install chromium"
+    ],
+    "bundles": [
+      "dist/model/speech",
+      "dist/model/codec",
+      "dist/model/codec-full",
+      "dist/model/encoder",
+      "dist/model-f32/speech",
+      "dist/model-f32/codec",
+      "dist/model-f32/codec-full",
+      "dist/model-f32/encoder"
+    ],
+    "parity": "target/release/zonos3-mini parity dist/model-f32 fixtures/goldens/golden_f32_reference_en.safetensors fixtures/goldens/golden_f32_embedding_en.safetensors fixtures/goldens/golden_f32_cfg_fr.safetensors fixtures/goldens/golden_f32_steered_en.safetensors fixtures/goldens/golden_f32_laci_replay.safetensors fixtures/goldens/golden_f32_encode.safetensors --threads 8",
+    "smoke": [
+      "node scripts/node-smoke.mjs dist/model --build web-single --out {out}/web-single.wav",
+      "node scripts/node-smoke.mjs dist/model --build web-single-relaxed --out {out}/web-single-relaxed.wav"
+    ],
+    "e2e": [
+      "ASR_PYTHON=.cache/asr/bin/python node e2e/run.mjs --threads 8 --build web-threaded-relaxed --out {out}/web-threaded-relaxed"
+    ],
+    "bench": "target/release/zonos3-mini bench dist/model --threads 8",
+    "page": [
+      "openToFirstAudioMs",
+      "cold.load",
+      "warm.heard",
+      "warm.rtf",
+      "revisitMs"
+    ],
+    "outputs": [
+      ".wav"
+    ]
   }
 }

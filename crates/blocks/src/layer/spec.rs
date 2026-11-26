@@ -108,7 +108,11 @@ pub(crate) enum FeedForwardSpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeadNorm {
     None,
+    /// Every query head by the weights `q_norm` (`head_dim`), every key head by `k_norm`.
     Rms,
+    /// Each query head by its own weights, `q_norm` holding them head after head; every key
+    /// head by `k_norm`.
+    RmsPerHead,
 }
 
 /// How rotary embeddings pair the elements of a head.

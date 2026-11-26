@@ -1,4 +1,7 @@
-use kernels::conv::{self, CausalConv3d, CausalShape, Conv2d, Depthwise2d, DepthwiseShape};
+use kernels::conv::{
+    self, CausalConv1d, CausalConv3d, CausalShape, Conv2d, Depthwise2d, DepthwiseShape,
+    DilatedShape,
+};
 use kernels::{Linear, Table, Vector};
 
 use crate::{Error, Store};
@@ -113,6 +116,17 @@ impl Load for CausalConv3d {
     fn load(store: &mut Store, prefix: &str, shape: CausalShape) -> Result<Self, Error> {
         let linear = Linear::load(store, prefix, shape.matrix())?;
         Ok(CausalConv3d::new(linear, shape.window, shape.kernel)?)
+    }
+}
+
+/// The causal 1-D convolution `prefix`: `prefix.weight`, `[outputs, window · inputs]`, oldest
+/// tap first, and its bias when the bundle has one.
+impl Load for CausalConv1d {
+    type Shape = DilatedShape;
+
+    fn load(store: &mut Store, prefix: &str, shape: DilatedShape) -> Result<Self, Error> {
+        let linear = Linear::load(store, prefix, shape.matrix())?;
+        Ok(CausalConv1d::new(linear, shape.window, shape.dilation)?)
     }
 }
 

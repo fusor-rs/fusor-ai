@@ -22,6 +22,8 @@
 
 pub(crate) mod attention;
 mod delta;
+mod experts;
+pub mod routed;
 
 use std::ops::Range;
 
@@ -328,26 +330,7 @@ impl Load for Hybrid {
     type Shape = Shape;
 
     fn load(store: &mut Store, prefix: &str, shape: Shape) -> Result<Self, bundle::Error> {
-        let Heads {
-            heads, kv_heads, ..
-        } = shape.attention.heads();
-        if kv_heads == 0 || !heads.is_multiple_of(kv_heads) {
-            return Err(bundle::Error::Format(format!(
-                "{prefix}: {heads} heads over {kv_heads} KV heads"
-            )));
-        }
-        if shape.delta.values() != shape.attention.heads().width() {
-            return Err(bundle::Error::Format(format!(
-                "{prefix}: the mixers' outputs differ in width, and share one buffer"
-            )));
-        }
-        if !shape.delta.value_dim.is_multiple_of(kernels::DOTS) {
-            return Err(bundle::Error::Format(format!(
-                "{prefix}: the delta rule's value width {} is not a multiple of {}",
-                shape.delta.value_dim,
-                kernels::DOTS
-            )));
-        }
+        check(prefix, &shape)?;
         let mut index = 0;
         let layers = load_each(
             store,
@@ -363,6 +346,31 @@ impl Load for Hybrid {
     }
 }
 
+/// That the mixers of `shape` fit the buffers they share.
+fn check(prefix: &str, shape: &Shape) -> Result<(), bundle::Error> {
+    let Heads {
+        heads, kv_heads, ..
+    } = shape.attention.heads();
+    if kv_heads == 0 || !heads.is_multiple_of(kv_heads) {
+        return Err(bundle::Error::Format(format!(
+            "{prefix}: {heads} heads over {kv_heads} KV heads"
+        )));
+    }
+    if shape.delta.values() != shape.attention.heads().width() {
+        return Err(bundle::Error::Format(format!(
+            "{prefix}: the mixers' outputs differ in width, and share one buffer"
+        )));
+    }
+    if !shape.delta.value_dim.is_multiple_of(kernels::DOTS) {
+        return Err(bundle::Error::Format(format!(
+            "{prefix}: the delta rule's value width {} is not a multiple of {}",
+            shape.delta.value_dim,
+            kernels::DOTS
+        )));
+    }
+    Ok(())
+}
+
 /// Layer `index`, under `prefix`.
 fn load_layer(
     store: &mut Store,
@@ -370,14 +378,38 @@ fn load_layer(
     shape: &Shape,
     index: usize,
 ) -> Result<HybridLayer, bundle::Error> {
-    let (hidden, eps) = (shape.hidden, shape.norm_eps);
-    let mixer = if shape.is_attention(index) {
+    let mixer = load_mixer(store, prefix, shape, (index, shape.norm_eps))?;
+    let mut scope = Scope::new(store, prefix);
+    let feed_forward = FeedForward::gated(
+        &mut scope,
+        shape.hidden,
+        shape.feed_forward,
+        Activation::Silu,
+    )?;
+    let [norm1, norm2] = load_norms(&mut scope, shape)?;
+    Ok(HybridLayer {
+        norm1,
+        mixer,
+        norm2,
+        feed_forward,
+    })
+}
+
+/// Layer `index`'s mixer under `prefix`, its attention heads normed with `head_norm_eps`.
+fn load_mixer(
+    store: &mut Store,
+    prefix: &str,
+    shape: &Shape,
+    (index, head_norm_eps): (usize, f32),
+) -> Result<Mixer, bundle::Error> {
+    let hidden = shape.hidden;
+    Ok(if shape.is_attention(index) {
         Mixer::Attention(attention::Weights::load(
             store,
             prefix,
             &shape.attention,
             hidden,
-            eps,
+            head_norm_eps,
         )?)
     } else {
         Mixer::Delta(delta::Weights::load(
@@ -385,22 +417,23 @@ fn load_layer(
             prefix,
             &shape.delta,
             hidden,
-            eps,
+            shape.norm_eps,
         )?)
-    };
-    let mut scope = Scope::new(store, prefix);
-    let feed_forward =
-        FeedForward::gated(&mut scope, hidden, shape.feed_forward, Activation::Silu)?;
-    Ok(HybridLayer {
-        norm1: Norm::Rms {
+    })
+}
+
+/// A layer's RMSNorms before its mixer and before its feed-forward, `input_norm` and
+/// `post_norm`.
+fn load_norms(scope: &mut Scope, shape: &Shape) -> Result<[Norm; 2], bundle::Error> {
+    let (hidden, eps) = (shape.hidden, shape.norm_eps);
+    Ok([
+        Norm::Rms {
             weight: scope.load("input_norm", hidden)?,
             eps,
         },
-        mixer,
-        norm2: Norm::Rms {
+        Norm::Rms {
             weight: scope.load("post_norm", hidden)?,
             eps,
         },
-        feed_forward,
-    })
+    ])
 }
