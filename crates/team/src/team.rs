@@ -1,6 +1,9 @@
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// Cap on threads for single-row decode: extra threads hit memory bandwidth and barrier cost.
+pub const DECODE_THREADS: usize = 8;
+
 pub struct Team {
     threads: usize,
     barrier: Barrier,

@@ -13,10 +13,7 @@ pub mod sampling;
 use bundle::{Load, Scope, Store};
 use kernels::ops::rms_norm;
 use kernels::{Linear, NARROW_COLUMN_ALIGN, QUAD, QuantizedRows, Table, Vector};
-use team::{Ctx, PerThread, SharedBuf, Team};
-
-/// Cap on threads for single-row decode: extra threads hit memory bandwidth and barrier cost.
-const DECODE_THREADS: usize = 8;
+use team::{Ctx, DECODE_THREADS, PerThread, SharedBuf, Team};
 
 use crate::rotary::Position;
 use crate::transformer::{self, Buffers, KvCache, Mask, Positioned, Span, Transformer};

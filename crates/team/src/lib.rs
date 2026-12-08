@@ -14,4 +14,4 @@ mod shared;
 mod team;
 
 pub use shared::{PerThread, SharedBuf};
-pub use team::{Ctx, Team};
+pub use team::{Ctx, DECODE_THREADS, Team};
