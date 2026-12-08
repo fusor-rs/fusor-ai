@@ -624,6 +624,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "fusor-ai-inkling2"
+version = "0.1.7"
+dependencies = [
+ "fusor-ai-metal",
+ "libc",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "fusor-ai-intern-decision"
 version = "0.1.7"
 dependencies = [
@@ -730,6 +741,13 @@ version = "0.1.7"
 dependencies = [
  "fusor-ai-kernels",
  "realfft",
+]
+
+[[package]]
+name = "fusor-ai-metal"
+version = "0.1.7"
+dependencies = [
+ "thiserror",
 ]
 
 [[package]]
@@ -1157,6 +1175,15 @@ dependencies = [
  "fusor-ai-runtime",
  "serde_json",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "inkling2-cli"
+version = "0.1.7"
+dependencies = [
+ "anyhow",
+ "clap",
+ "fusor-ai-inkling2",
 ]
 
 [[package]]

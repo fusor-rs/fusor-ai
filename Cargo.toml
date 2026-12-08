@@ -8,6 +8,7 @@ members = [
     "crates/compile",
     "crates/runtime",
     "crates/harness",
+    "crates/metal",
     "models/ming/model",
     "models/ming/compile",
     "models/ming/runtime",
@@ -88,6 +89,8 @@ members = [
     "models/zonos3-mini/compile",
     "models/zonos3-mini/runtime",
     "models/zonos3-mini/cli",
+    "models/inkling2/model",
+    "models/inkling2/cli",
 ]
 resolver = "2"
 
@@ -132,6 +135,7 @@ bundle = { package = "fusor-ai-bundle", path = "crates/bundle", version = "=0.1.
 compile = { package = "fusor-ai-compile", path = "crates/compile", version = "=0.1.7" }
 runtime = { package = "fusor-ai-runtime", path = "crates/runtime", version = "=0.1.7" }
 harness = { package = "fusor-ai-harness", path = "crates/harness", version = "=0.1.7" }
+metal = { package = "fusor-ai-metal", path = "crates/metal", version = "=0.1.7" }
 ming = { package = "fusor-ai-ming", path = "models/ming/model", version = "=0.1.7" }
 ming-compile = { package = "fusor-ai-ming-compile", path = "models/ming/compile", version = "=0.1.7" }
 phonon = { package = "fusor-ai-phonon", path = "models/phonon/model", version = "=0.1.7" }
@@ -172,6 +176,7 @@ pjit-21k = { package = "fusor-ai-pjit-21k", path = "models/pjit-21k/model", vers
 pjit-21k-compile = { package = "fusor-ai-pjit-21k-compile", path = "models/pjit-21k/compile", version = "=0.1.7" }
 zonos3-mini = { package = "fusor-ai-zonos3-mini", path = "models/zonos3-mini/model", version = "=0.1.7" }
 zonos3-mini-compile = { package = "fusor-ai-zonos3-mini-compile", path = "models/zonos3-mini/compile", version = "=0.1.7" }
+inkling2 = { package = "fusor-ai-inkling2", path = "models/inkling2/model", version = "=0.1.7" }
 rayon = "=1.12.0"
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"

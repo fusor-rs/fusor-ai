@@ -1,0 +1,24 @@
+[package]
+name = "fusor-ai-inkling2"
+description = "Inkling 2 Mini native Apple Metal 3.1 inference engine: 48-visit looped core, DFloat11, Exact Cauchy-Schwarz lm_head, Split-K FlashDecoding, NVFP4/MXFP8 MoE, and hybrid speculative tree decoding."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "inkling2"
+
+[dependencies]
+metal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.191"
+
+[lints]
+workspace = true

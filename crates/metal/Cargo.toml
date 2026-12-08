@@ -1,0 +1,18 @@
+[package]
+name = "fusor-ai-metal"
+description = "Generic Apple Metal 3.1 compute bridge, shared unified-memory buffers, single-encoder command batches, and GPU timestamps. No model architecture; compiles with unsupported-target stubs outside macOS."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "metal"
+
+[dependencies]
+thiserror.workspace = true
+
+[lints]
+workspace = true

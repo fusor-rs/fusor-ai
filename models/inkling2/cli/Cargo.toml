@@ -1,0 +1,22 @@
+[package]
+name = "inkling2-cli"
+description = "Native Inkling 2 Mini host CLI for Metal GPU roofline benchmarks."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "inkling2"
+path = "src/main.rs"
+doc = false
+
+[dependencies]
+inkling2.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+
+[lints]
+workspace = true
