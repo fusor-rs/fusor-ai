@@ -97,35 +97,20 @@ impl Pixels {
     pub fn resize(&self, size: Size, filter: Filter) -> Pixels {
         let horizontal = Weights::new(self.size.width, size.width, filter);
         let vertical = Weights::new(self.size.height, size.height, filter);
-        let channels = self.channels;
-        let source = &self.values;
-        let wide: Vec<u8> = (0..self.size.height * size.width * channels)
-            .map(|at| {
-                let (row, x, channel) = (
-                    at / channels / size.width,
-                    at / channels % size.width,
-                    at % channels,
-                );
-                let line = row * self.size.width;
-                horizontal.value(x, |column| source[(line + column) * channels + channel])
-            })
-            .collect();
-        let stride = size.width * channels;
-        let values = (0..size.height * stride)
-            .map(|at| vertical.value(at / stride, |row| wide[row * stride + at % stride]))
-            .collect();
+        let wide = horizontal.resample_horizontal(&self.values, self.size.width, self.channels);
+        let values = vertical.resample_vertical(&wide, size.width * self.channels);
         Pixels {
             size,
-            channels,
+            channels: self.channels,
             values,
         }
     }
 }
 
-/// One pass's filter: for each output pixel, its first source pixel and its fixed-point weights.
+/// One pass's filter: flat fixed-point weights and per-output `(first_source, offset, count)`.
 struct Weights {
-    first: Vec<usize>,
-    weights: Vec<Vec<i32>>,
+    spans: Vec<(usize, usize, usize)>,
+    taps: Vec<i32>,
 }
 
 /// Pillow's `precompute_coeffs`: per output pixel its first source pixel and its taps' weights,
@@ -156,32 +141,142 @@ fn coefficients(source: usize, target: usize, filter: Filter) -> (Vec<usize>, Ve
 impl Weights {
     /// `normalize_coeffs_8bpc` of Pillow's `Resample.c` over `coefficients`.
     fn new(source: usize, target: usize, filter: Filter) -> Self {
-        let (first, taps) = coefficients(source, target, filter);
-        let weights = taps
-            .iter()
-            .map(|normalized| {
-                normalized
-                    .iter()
-                    .map(|tap| {
-                        let scaled = tap * f64::from(1u32 << PRECISION_BITS);
-                        (scaled + 0.5f64.copysign(scaled)) as i32
-                    })
-                    .collect()
-            })
-            .collect();
-        Self { first, weights }
+        let (first, rows) = coefficients(source, target, filter);
+        let mut spans = Vec::with_capacity(target);
+        let mut taps = Vec::new();
+        for (start, normalized) in first.into_iter().zip(rows) {
+            let offset = taps.len();
+            for tap in normalized {
+                let scaled = tap * f64::from(1u32 << PRECISION_BITS);
+                taps.push((scaled + 0.5f64.copysign(scaled)) as i32);
+            }
+            spans.push((start, offset, taps.len() - offset));
+        }
+        Self { spans, taps }
     }
 
-    /// Output pixel `out` from the source values `sample(x)`, as Pillow's 8-bit passes round
-    /// and clamp it.
-    fn value(&self, out: usize, sample: impl Fn(usize) -> u8) -> u8 {
-        let first = self.first[out];
-        let taps = self.weights[out].iter().enumerate();
-        let sum = taps.fold(1 << (PRECISION_BITS - 1), |sum: i32, (tap, weight)| {
-            sum + i32::from(sample(first + tap)) * weight
-        });
-        (sum >> PRECISION_BITS).clamp(0, i32::from(u8::MAX)) as u8
+    fn resample_horizontal(&self, source: &[u8], width: usize, channels: usize) -> Vec<u8> {
+        let row_bytes = width * channels;
+        let height = source.len() / row_bytes;
+        let mut out = Vec::with_capacity(height * self.spans.len() * channels);
+        match channels {
+            1 => self.horizontal_const::<1>(source, row_bytes, &mut out),
+            RGB => self.horizontal_const::<RGB>(source, row_bytes, &mut out),
+            RGBA => self.horizontal_const::<RGBA>(source, row_bytes, &mut out),
+            _ => self.horizontal_generic(source, row_bytes, channels, &mut out),
+        }
+        out
     }
+
+    fn horizontal_const<const C: usize>(&self, source: &[u8], row_bytes: usize, out: &mut Vec<u8>) {
+        let out_row = self.spans.len() * C;
+        let mut groups = source.chunks_exact(4 * row_bytes);
+        for band in groups.by_ref() {
+            let lines: [&[u8]; 4] =
+                std::array::from_fn(|row| &band[row * row_bytes..(row + 1) * row_bytes]);
+            let base = out.len();
+            out.resize(base + 4 * out_row, 0);
+            for (col, &(first, offset, count)) in self.spans.iter().enumerate() {
+                let taps = &self.taps[offset..offset + count];
+                let pixels = horizontal_pixels_4::<C>(lines, first, taps);
+                for (row, pixel) in pixels.into_iter().enumerate() {
+                    out[base + row * out_row + col * C..][..C].copy_from_slice(&pixel);
+                }
+            }
+        }
+        for line in groups.remainder().chunks_exact(row_bytes) {
+            for &(first, offset, count) in &self.spans {
+                let pixels = &line[first * C..(first + count) * C];
+                let taps = &self.taps[offset..offset + count];
+                out.extend(horizontal_pixel::<C>(pixels, taps));
+            }
+        }
+    }
+
+    fn horizontal_generic(
+        &self,
+        source: &[u8],
+        row_bytes: usize,
+        channels: usize,
+        out: &mut Vec<u8>,
+    ) {
+        for line in source.chunks_exact(row_bytes) {
+            for &(first, offset, count) in &self.spans {
+                let taps = &self.taps[offset..offset + count];
+                for channel in 0..channels {
+                    out.push(horizontal_channel(line, first, channels, channel, taps));
+                }
+            }
+        }
+    }
+
+    /// Vertical pass row-major so each tap streams across contiguous source rows.
+    fn resample_vertical(&self, wide: &[u8], stride: usize) -> Vec<u8> {
+        let half = 1 << (PRECISION_BITS - 1);
+        let mut sums = vec![0i32; stride];
+        let mut out = Vec::with_capacity(self.spans.len() * stride);
+        for &(first, offset, count) in &self.spans {
+            sums.fill(half);
+            for (tap, &weight) in self.taps[offset..offset + count].iter().enumerate() {
+                let row = &wide[(first + tap) * stride..][..stride];
+                for (sum, &byte) in sums.iter_mut().zip(row) {
+                    *sum += i32::from(byte) * weight;
+                }
+            }
+            out.extend(sums.iter().map(|&sum| round_clamp(sum)));
+        }
+        out
+    }
+}
+
+#[inline(always)]
+fn horizontal_pixels_4<const C: usize>(
+    lines: [&[u8]; 4],
+    first: usize,
+    taps: &[i32],
+) -> [[u8; C]; 4] {
+    let mut sums = [[1 << (PRECISION_BITS - 1); 4]; C];
+    let start = first * C;
+    for (tap, &weight) in taps.iter().enumerate() {
+        let at = start + tap * C;
+        for (channel, channel_sums) in sums.iter_mut().enumerate() {
+            for (sum, line) in channel_sums.iter_mut().zip(lines) {
+                *sum += i32::from(line[at + channel]) * weight;
+            }
+        }
+    }
+    std::array::from_fn(|row| std::array::from_fn(|channel| round_clamp(sums[channel][row])))
+}
+
+#[inline(always)]
+fn horizontal_pixel<const C: usize>(pixels: &[u8], taps: &[i32]) -> [u8; C] {
+    let mut sums = [1 << (PRECISION_BITS - 1); C];
+    for (pixel, &weight) in pixels.as_chunks::<C>().0.iter().zip(taps) {
+        for (sum, &byte) in sums.iter_mut().zip(pixel) {
+            *sum += i32::from(byte) * weight;
+        }
+    }
+    sums.map(round_clamp)
+}
+
+#[inline(always)]
+fn horizontal_channel(
+    line: &[u8],
+    first: usize,
+    channels: usize,
+    channel: usize,
+    taps: &[i32],
+) -> u8 {
+    let mut sum = 1 << (PRECISION_BITS - 1);
+    for (tap, &weight) in taps.iter().enumerate() {
+        sum += i32::from(line[(first + tap) * channels + channel]) * weight;
+    }
+    round_clamp(sum)
+}
+
+#[inline(always)]
+fn round_clamp(sum: i32) -> u8 {
+    (sum >> PRECISION_BITS).clamp(0, i32::from(u8::MAX)) as u8
 }
 
 /// `grid` (`from.height × from.width` cells of `width` values each, row-major) resampled to

@@ -12,7 +12,9 @@ use blocks::istft::{FftScratch, Istft, OverlapAdd};
 use blocks::lm::Decoder;
 use blocks::transformer::{Buffers, KvCache, Mask, Span};
 use bundle::{Load, Scope, Store};
-use kernels::{Linear, QuantizedRows, Vector};
+use kernels::{
+    BLOCK, Input, Linear, MatrixStorage, Quantized, QuantizedRows, Vector, quantize_rows,
+};
 use team::{Ctx, PerThread, SharedBuf, Team};
 
 use crate::flow_head::LATENT;
@@ -47,25 +49,41 @@ pub(crate) struct Vocoder {
 pub(crate) struct VocoderState {
     cache: KvCache,
     buffers: Buffers,
+    normed: SharedBuf,
+    quants: SharedBuf<i8>,
+    scales: SharedBuf<f32>,
+    corrections: SharedBuf<i32>,
     spectrum: SharedBuf,
     frames: SharedBuf,
     fft_scratch: PerThread<FftScratch>,
-    quant: PerThread<(Vec<f32>, QuantizedRows)>,
-    previous: Option<Vec<f32>>,
+    row_norm: PerThread<Vec<f32>>,
+    fc1_quant: QuantizedRows,
+    current: Vec<f32>,
+    previous: Vec<f32>,
+    has_previous: bool,
     overlap: OverlapAdd,
 }
 
 impl VocoderState {
     pub(crate) fn new(vocoder: &Vocoder, threads: usize) -> Self {
         let istft = &vocoder.istft;
+        let head_values = UPSAMPLE * HIDDEN;
+        let head_groups = head_values.div_ceil(BLOCK);
         Self {
             cache: KvCache::new(QWEN2_SHAPE, RING),
             buffers: QWEN2_SHAPE.buffers(UPSAMPLE, threads),
+            normed: SharedBuf::new(head_values),
+            quants: SharedBuf::new(head_values),
+            scales: SharedBuf::new(head_groups),
+            corrections: SharedBuf::new(head_groups),
             spectrum: SharedBuf::new(UPSAMPLE * 2 * istft.bins()),
             frames: SharedBuf::new(UPSAMPLE * istft.n_fft()),
             fft_scratch: PerThread::new(threads, || istft.scratch()),
-            quant: PerThread::new(threads, Default::default),
-            previous: None,
+            row_norm: PerThread::new(threads, || vec![0.0; HIDDEN]),
+            fc1_quant: QuantizedRows::default(),
+            current: vec![0.0; HIDDEN],
+            previous: vec![0.0; HIDDEN],
+            has_previous: false,
             overlap: istft.overlap_add(HOP),
         }
     }
@@ -73,7 +91,7 @@ impl VocoderState {
     /// Forgets the utterance (the KV ring needs no clearing: positions restart at 0 and every
     /// slot is written before it is read).
     pub(crate) fn reset(&mut self) {
-        self.previous = None;
+        self.has_previous = false;
         self.overlap.reset();
     }
 }
@@ -87,45 +105,45 @@ impl Vocoder {
         latent: &[f32],
         out: &mut Vec<f32>,
     ) {
-        let mut current = vec![0.0; HIDDEN];
-        let mut quant = QuantizedRows::default();
-        self.fc1.apply(latent, &mut quant, &mut current);
+        self.fc1
+            .apply(latent, &mut state.fc1_quant, &mut state.current);
         // The first frame clamps h_{−1} to h_0 and has no earlier positions to complete.
-        let (previous, weights) = match state.previous.take() {
-            None => (current.clone(), &EARLY[..]),
-            Some(previous) => (previous, &LATE_THEN_EARLY[..]),
+        let weights = if state.has_previous {
+            &LATE_THEN_EARLY[..]
+        } else {
+            state.previous.copy_from_slice(&state.current);
+            state.has_previous = true;
+            &EARLY[..]
         };
-        let position = |row: usize, col: usize| {
-            let (previous_weight, current_weight) = weights[row];
-            previous_weight * previous[col] + current_weight * current[col]
-        };
-        self.decode(team, state, position, weights.len());
-        state.previous = Some(current);
+        let hidden = state.buffers.hidden.get_mut();
+        for (row, &(previous_weight, current_weight)) in weights.iter().enumerate() {
+            let dst = &mut hidden[row * HIDDEN..(row + 1) * HIDDEN];
+            for ((slot, &prev), &curr) in dst.iter_mut().zip(&state.previous).zip(&state.current) {
+                *slot = previous_weight * prev + current_weight * curr;
+            }
+        }
+        self.run_rows(team, state, weights.len());
+        std::mem::swap(&mut state.previous, &mut state.current);
         state.overlap.emit_ready(out);
     }
 
     /// Flushes the last frame's two positions (h_T clamped to h_{T−1}) and the tail.
     pub(crate) fn finish(&self, team: &Team, state: &mut VocoderState, out: &mut Vec<f32>) {
-        let Some(last) = state.previous.take() else {
+        if !state.has_previous {
             return;
-        };
-        self.decode(team, state, |_, col| last[col], LATE.len());
+        }
+        state.has_previous = false;
+        let hidden = state.buffers.hidden.get_mut();
+        for row in 0..LATE.len() {
+            hidden[row * HIDDEN..(row + 1) * HIDDEN].copy_from_slice(&state.previous);
+        }
+        self.run_rows(team, state, LATE.len());
         state.overlap.finish(out);
     }
 
-    /// Runs `rows` upsampled positions (`position(row, col)` gives their values) through the
-    /// backbone, the head and the inverse STFT, then overlap-adds them.
-    fn decode(
-        &self,
-        team: &Team,
-        state: &mut VocoderState,
-        position: impl Fn(usize, usize) -> f32,
-        rows: usize,
-    ) {
-        let hidden = state.buffers.hidden.get_mut();
-        for (index, value) in hidden[..rows * HIDDEN].iter_mut().enumerate() {
-            *value = position(index / HIDDEN, index % HIDDEN);
-        }
+    /// Runs `rows` upsampled positions already in `buffers.hidden` through the backbone, the
+    /// head and the inverse STFT, then overlap-adds them.
+    fn run_rows(&self, team: &Team, state: &mut VocoderState, rows: usize) {
         let span = Span {
             rows,
             first: state.overlap.frames(),
@@ -136,6 +154,8 @@ impl Vocoder {
             self.qwen2
                 .body
                 .forward(ctx, &shared.cache, &shared.buffers, span);
+            self.prepare_spectrum(ctx, shared, rows);
+            ctx.barrier();
             self.spectrum(ctx, shared, rows);
             ctx.barrier();
             self.frames(ctx, shared, rows);
@@ -146,15 +166,49 @@ impl Vocoder {
         }
     }
 
+    /// Norms and quantizes this thread's rows of `buffers.hidden` once for `self.head`.
+    fn prepare_spectrum(&self, ctx: &Ctx, state: &VocoderState, rows: usize) {
+        let storage = self.head.matrix().storage;
+        let row_norm = state.row_norm.get(ctx);
+        for row in ctx.split(rows, 1) {
+            let values = row * HIDDEN..(row + 1) * HIDDEN;
+            match storage {
+                MatrixStorage::F32(_) => {
+                    self.qwen2
+                        .final_norm(&state.buffers, row, state.normed.part(values));
+                }
+                MatrixStorage::Quant { format, .. } => {
+                    self.qwen2.final_norm(&state.buffers, row, row_norm);
+                    let group = format.group();
+                    let groups = values.start / group..values.end / group;
+                    quantize_rows(
+                        row_norm,
+                        format,
+                        state.quants.part(values),
+                        state.scales.part(groups.clone()),
+                        state.corrections.part(groups),
+                    );
+                }
+            }
+        }
+    }
+
     /// `spectrum[row, cols] = head(norm(hidden[row]))` for this thread's columns.
     fn spectrum(&self, ctx: &Ctx, state: &VocoderState, rows: usize) {
         let width = 2 * self.istft.bins();
-        let (normed, quant) = state.quant.get(ctx);
-        normed.resize(rows * HIDDEN, 0.0);
-        for (row, out) in normed.as_chunks_mut::<HIDDEN>().0.iter_mut().enumerate() {
-            self.qwen2.final_norm(&state.buffers, row, out);
-        }
-        let input = quant.input(&self.head.matrix(), normed);
+        let len = rows * HIDDEN;
+        let input = match self.head.matrix().storage {
+            MatrixStorage::F32(_) => Input::F32(&state.normed.read()[..len]),
+            MatrixStorage::Quant { format, .. } => {
+                let groups = len / format.group();
+                Input::Quant(Quantized {
+                    format,
+                    quants: &state.quants.read()[..len],
+                    scales: &state.scales.read()[..groups],
+                    corrections: &state.corrections.read()[..groups],
+                })
+            }
+        };
         let cols = ctx.split(width, SPECTRUM_ALIGN);
         self.head.project(&input, cols, |row, col, value| {
             state.spectrum.set(row * width + col, value);

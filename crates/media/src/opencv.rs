@@ -329,17 +329,7 @@ fn resize_by_taps(image: &Pixels, size: Size, taps: Taps) -> Pixels {
 /// bilinear interpolation, in f32 with fused multiply-adds as OpenCV's vector code does it.
 pub fn rotate(image: &Pixels, degrees: f64, border: Border) -> Pixels {
     let Size { width, height } = image.size;
-    let (center_x, center_y) = (width as f64 / 2.0, height as f64 / 2.0);
-    let (cos, sin) = (degrees.to_radians().cos(), degrees.to_radians().sin());
-    let forward = [
-        cos,
-        sin,
-        (1.0 - cos) * center_x - sin * center_y,
-        -sin,
-        cos,
-        sin * center_x + (1.0 - cos) * center_y,
-    ];
-    let inverse = invert_affine(forward).map(|value| value as f32);
+    let inverse = rotation_inverse(image.size, degrees);
     let mut out = Vec::with_capacity(width * height);
     for y in 0..height {
         let row_x = fused(y as f32, inverse[1], inverse[2]);
@@ -351,6 +341,144 @@ pub fn rotate(image: &Pixels, degrees: f64, border: Border) -> Pixels {
         }
     }
     gray(image.size, out)
+}
+
+/// The per-row pixel sums of `rotate(image, degrees, Border::Constant(0))` without materializing
+/// the rotated image.
+pub fn rotated_row_sums(image: &Pixels, degrees: f64) -> Vec<i64> {
+    let Size { width, height } = image.size;
+    if degrees == 0.0 {
+        return image
+            .values
+            .chunks_exact(width)
+            .map(|row| row.iter().map(|&level| i64::from(level)).sum())
+            .collect();
+    }
+    let inv = rotation_inverse(image.size, degrees);
+    let mut sums = Vec::with_capacity(height);
+    for y in 0..height {
+        let row_x = fused(y as f32, inv[1], inv[2]);
+        let row_y = fused(y as f32, inv[4], inv[5]);
+        let valid = intersect(
+            x_range(row_x, inv[0], (-2.0, width as f64 + 1.0), width),
+            x_range(row_y, inv[3], (-2.0, height as f64 + 1.0), width),
+        );
+        if valid.0 >= valid.1 {
+            sums.push(0);
+            continue;
+        }
+        let inner = if width >= 2 && height >= 2 {
+            intersect(
+                valid,
+                intersect(
+                    x_range(row_x, inv[0], (0.5, width as f64 - 1.5), width),
+                    x_range(row_y, inv[3], (0.5, height as f64 - 1.5), width),
+                ),
+            )
+        } else {
+            (valid.0, valid.0)
+        };
+        let mut sum = 0i64;
+        if inner.0 < inner.1 {
+            sum += border_row_sum(image, inv, (row_x, row_y), valid.0..inner.0);
+            sum += interior_row_sum(image, inv, (row_x, row_y), inner.0..inner.1);
+            sum += border_row_sum(image, inv, (row_x, row_y), inner.1..valid.1);
+        } else {
+            sum += border_row_sum(image, inv, (row_x, row_y), valid.0..valid.1);
+        }
+        sums.push(sum);
+    }
+    sums
+}
+
+fn rotation_inverse(size: Size, degrees: f64) -> [f32; 6] {
+    let (center_x, center_y) = (size.width as f64 / 2.0, size.height as f64 / 2.0);
+    let (cos, sin) = (degrees.to_radians().cos(), degrees.to_radians().sin());
+    let forward = [
+        cos,
+        sin,
+        (1.0 - cos) * center_x - sin * center_y,
+        -sin,
+        cos,
+        sin * center_x + (1.0 - cos) * center_y,
+    ];
+    invert_affine(forward).map(|value| value as f32)
+}
+
+/// Range of integer `x ∈ [0, width)` where `lo <= base + step * x <= hi`.
+fn x_range(base: f32, step: f32, (lo, hi): (f64, f64), width: usize) -> (usize, usize) {
+    let (base, step) = (f64::from(base), f64::from(step));
+    if step == 0.0 {
+        return if base >= lo && base <= hi {
+            (0, width)
+        } else {
+            (0, 0)
+        };
+    }
+    let (start, end) = if step > 0.0 {
+        ((lo - base) / step, (hi - base) / step)
+    } else {
+        ((hi - base) / step, (lo - base) / step)
+    };
+    let left = start.ceil().max(0.0).min(width as f64) as usize;
+    let right = (end.floor() + 1.0).max(0.0).min(width as f64) as usize;
+    (left, right)
+}
+
+fn intersect((a0, a1): (usize, usize), (b0, b1): (usize, usize)) -> (usize, usize) {
+    let start = a0.max(b0);
+    let end = a1.min(b1);
+    (start, end.max(start))
+}
+
+fn border_row_sum(
+    image: &Pixels,
+    inv: [f32; 6],
+    (row_x, row_y): (f32, f32),
+    cols: std::ops::Range<usize>,
+) -> i64 {
+    let mut sum = 0i64;
+    for x in cols {
+        let source_x = fused(inv[0], x as f32, row_x);
+        let source_y = fused(inv[3], x as f32, row_y);
+        sum += i64::from(bilinear(image, source_x, source_y, Border::Constant(0)));
+    }
+    sum
+}
+
+/// Row sum over interior `cols` guaranteed to have all 4 bilinear neighbors inside `image`.
+fn interior_row_sum(
+    image: &Pixels,
+    inv: [f32; 6],
+    (row_x, row_y): (f32, f32),
+    cols: std::ops::Range<usize>,
+) -> i64 {
+    let width = image.size.width;
+    let values = &image.values;
+    let (a0, a3) = (inv[0], inv[3]);
+    let mut sum = 0i64;
+    for x in cols {
+        let source_x = fused(a0, x as f32, row_x);
+        let source_y = fused(a3, x as f32, row_y);
+        let (left_f, top_f) = (source_x.floor(), source_y.floor());
+        let at = top_f as usize * width + left_f as usize;
+        let (top_left, top_right) = (values[at], values[at + 1]);
+        let (bot_left, bot_right) = (values[at + width], values[at + width + 1]);
+        if (top_left | top_right | bot_left | bot_right) == 0 {
+            continue;
+        }
+        if top_left == top_right && top_left == bot_left && top_left == bot_right {
+            sum += i64::from(top_left);
+            continue;
+        }
+        let (across, down) = (source_x - left_f, source_y - top_f);
+        let (tl, tr) = (f32::from(top_left), f32::from(top_right));
+        let (bl, br) = (f32::from(bot_left), f32::from(bot_right));
+        let upper = fused(across, tr - tl, tl);
+        let lower = fused(across, br - bl, bl);
+        sum += i64::from(saturate(fused(down, lower - upper, upper)));
+    }
+    sum
 }
 
 /// `factor · other + addend` rounded once, as a fused multiply-add: the product of two f32 is
@@ -442,4 +570,33 @@ pub fn rotate_quarters(image: &Pixels, quarter_turns: usize) -> Pixels {
 /// `saturate_cast<uchar>` of a float: rounded half to even, clamped.
 fn saturate(value: f32) -> u8 {
     value.round_ties_even().clamp(0.0, 255.0) as u8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Border, Size, gray, rotate, rotated_row_sums};
+
+    #[test]
+    fn rotated_row_sums_match_rotate_bit_for_bit() {
+        let (width, height) = (37, 29);
+        let values: Vec<u8> = (0..width * height)
+            .map(|i| {
+                if i % 5 == 0 {
+                    ((i * 73) % 256) as u8
+                } else {
+                    0
+                }
+            })
+            .collect();
+        let image = gray(Size { width, height }, values);
+        for degrees in [0.0, -45.0, -3.7, 0.1, 17.3, 45.0] {
+            let rotated = rotate(&image, degrees, Border::Constant(0));
+            let want: Vec<i64> = rotated
+                .values
+                .chunks_exact(width)
+                .map(|row| row.iter().map(|&level| i64::from(level)).sum())
+                .collect();
+            assert_eq!(rotated_row_sums(&image, degrees), want, "degrees={degrees}");
+        }
+    }
 }

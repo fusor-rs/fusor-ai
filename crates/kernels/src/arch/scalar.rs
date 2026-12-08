@@ -4,14 +4,16 @@
 )]
 
 use super::{ACTIVATION_MAX, EXP_RUN, LANES};
-use crate::ops::{exp, exp_fast, gelu_tanh, silu};
+use crate::ops::{elu, exp, exp_fast, gelu_erf, gelu_tanh, hard_swish, quick_gelu, silu};
 use crate::quant::{BLOCK, CHUNK_INPUTS, WORD, absmax};
 
 pub(crate) struct Scalar;
 
 impl super::Backend for Scalar {
     type Chunk = [i32; 16];
+    type Weights = [i32; 16];
     type Dots = [i32; LANES];
+    type Acc = [i32; LANES];
     type Sums = [f32; LANES];
     const TILE: usize = 4;
 
@@ -21,12 +23,20 @@ impl super::Backend for Scalar {
         std::array::from_fn(|i| i32::from(bytes[i]))
     }
 
-    fn nibbles(word: Self::Chunk, part: usize) -> Self::Chunk {
-        word.map(|byte| (byte >> (4 * part)) & 0x0f)
+    fn prepare_weights<const SIGNED_Q7: bool>(chunk: Self::Chunk) -> Self::Weights {
+        chunk
     }
 
-    fn bit_pairs(word: Self::Chunk, part: usize) -> Self::Chunk {
-        word.map(|byte| (byte >> (2 * part)) & 0b11)
+    fn splat_u8(byte: u8) -> Self::Chunk {
+        [i32::from(byte); 16]
+    }
+
+    fn and_chunk(left: Self::Chunk, right: Self::Chunk) -> Self::Chunk {
+        std::array::from_fn(|i| left[i] & right[i])
+    }
+
+    fn shr_chunk<const BITS: i32>(word: Self::Chunk) -> Self::Chunk {
+        word.map(|byte| ((byte as u32) >> BITS) as i32)
     }
 
     unsafe fn broadcast(at: *const i8) -> Self::Chunk {
@@ -65,11 +75,15 @@ impl super::Backend for Scalar {
         sum
     }
 
-    fn seed(correction: i32) -> Self::Dots {
+    fn add_dots(left: Self::Dots, right: Self::Dots) -> Self::Dots {
+        std::array::from_fn(|lane| left[lane] + right[lane])
+    }
+
+    fn seed<const SIGNED_Q7: bool>(correction: i32) -> Self::Dots {
         [correction; LANES]
     }
 
-    fn dot(dots: Self::Dots, activations: Self::Chunk, weights: Self::Chunk) -> Self::Dots {
+    fn dot(dots: Self::Dots, activations: Self::Chunk, weights: Self::Weights) -> Self::Dots {
         std::array::from_fn(|lane| {
             let products = (0..CHUNK_INPUTS).map(|input| {
                 activations[lane * CHUNK_INPUTS + input] * weights[lane * CHUNK_INPUTS + input]
@@ -78,11 +92,22 @@ impl super::Backend for Scalar {
         })
     }
 
+    fn zero_acc() -> Self::Acc {
+        [0; LANES]
+    }
+
+    fn dot_acc(acc: Self::Acc, activations: Self::Chunk, weights: Self::Weights) -> Self::Acc {
+        Self::dot(acc, activations, weights)
+    }
+
+    fn flush_acc(dots: Self::Dots, acc: Self::Acc) -> Self::Dots {
+        std::array::from_fn(|lane| dots[lane] + acc[lane])
+    }
+
     fn scale(
         sums: Self::Sums,
         dots: Self::Dots,
-        column_scales: Self::Sums,
-        row_scale: f32,
+        (column_scales, row_scale): (Self::Sums, f32),
     ) -> Self::Sums {
         std::array::from_fn(|lane| {
             sums[lane] + dots[lane] as f32 * (column_scales[lane] * row_scale)
@@ -107,6 +132,22 @@ impl super::Backend for Scalar {
 
     fn silu_sweep(x: &mut [f32]) {
         x.iter_mut().for_each(|value| *value = silu(*value));
+    }
+
+    fn gelu_erf_sweep(x: &mut [f32]) {
+        x.iter_mut().for_each(|value| *value = gelu_erf(*value));
+    }
+
+    fn elu_sweep(x: &mut [f32]) {
+        x.iter_mut().for_each(|value| *value = elu(*value));
+    }
+
+    fn hard_swish_sweep(x: &mut [f32]) {
+        x.iter_mut().for_each(|value| *value = hard_swish(*value));
+    }
+
+    fn quick_gelu_sweep(x: &mut [f32]) {
+        x.iter_mut().for_each(|value| *value = quick_gelu(*value));
     }
 
     fn dot_f32(left: &[f32], right: &[f32]) -> f32 {

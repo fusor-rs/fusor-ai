@@ -1,28 +1,38 @@
 #![expect(unsafe_code, reason = "NEON intrinsics and loads through raw pointers")]
 
 use std::arch::aarch64::{
-    float32x4_t, int8x16_t, int32x4_t, vabsq_f32, vaddq_f32, vaddq_s32, vaddvq_f32, vaddvq_s32,
-    vandq_u8, vcombine_s8, vcombine_s16, vcvtq_f32_s32, vcvtq_s32_f32, vdivq_f32, vdotq_s32,
-    vdupq_n_f32, vdupq_n_s8, vdupq_n_s32, vdupq_n_u8, vfmaq_f32, vfmsq_f32, vgetq_lane_f32,
-    vld1q_dup_s32, vld1q_f32, vld1q_s8, vmaxq_f32, vmaxvq_f32, vminq_f32, vmulq_f32, vmulq_n_f32,
-    vnegq_f32, vqmovn_s16, vqmovn_s32, vreinterpretq_f32_s32, vreinterpretq_s8_s32,
-    vreinterpretq_s8_u8, vreinterpretq_u8_s8, vrndnq_f32, vshlq_n_s32, vshlq_u8, vshrq_n_u8,
-    vst1q_f32, vst1q_s8, vsubq_f32,
+    float32x4_t, float32x4x2_t, int8x16_t, int32x4_t, vabsq_f32, vaddq_f32, vaddq_s32, vaddvq_f32,
+    vaddvq_s32, vandq_s8, vbslq_f32, vcgtq_f32, vcvtq_f32_s32, vcvtq_s32_f32, vdivq_f32, vdotq_s32,
+    vdupq_n_f32, vdupq_n_s8, vdupq_n_s32, vfmaq_f32, vfmsq_f32, vgetq_lane_f32, vld1q_dup_s32,
+    vld1q_f32, vld1q_s8, vld2q_f32, vmaxq_f32, vmaxvq_f32, vminq_f32, vmulq_f32, vmulq_n_f32,
+    vnegq_f32, vreinterpretq_f32_s32, vreinterpretq_s8_s32, vreinterpretq_s8_u8,
+    vreinterpretq_s32_f32, vreinterpretq_u8_s8, vreinterpretq_u8_u16, vreinterpretq_u16_f32,
+    vrndnq_f32, vshlq_n_s32, vshrq_n_u8, vst1q_f32, vst1q_s8, vst2q_f32, vsubq_f32, vuzp1q_u8,
+    vuzp1q_u16,
 };
 
-use super::{Backend, DOTS, EXP_RUN, LANES};
+use super::{Backend, DOTS, DepthwiseKernel, EXP_RUN, LANES};
 use crate::ops::{
-    EXP_BIAS, EXP_MAX, EXP_MIN, EXP_POLYNOMIAL, EXP_TAYLOR, GELU_TANH_CUBIC, GELU_TANH_SCALE,
-    LN2_HIGH, LN2_LOW, gelu_tanh, silu,
+    ERF_DENOMINATOR, ERF_LIMIT, ERF_NUMERATOR, EXP_MAX, EXP_MIN, EXP_POLYNOMIAL, EXP_TAYLOR,
+    GELU_TANH_CUBIC, GELU_TANH_SCALE, HARD_SWISH_SLOPE, QUICK_GELU_SHARPNESS, elu, fma, gelu_erf,
+    gelu_tanh, hard_swish, quick_gelu, silu,
 };
+use crate::quant::BLOCK;
 
 pub(crate) struct Neon;
 
+/// `1.5 · 2²³`: adding it to a value within `±2²²` rounds ties-even to the nearest integer in
+/// the sum's low bits.
+const ROUNDING: f32 = 12_582_912.0;
+
 impl super::Backend for Neon {
     type Chunk = int8x16_t;
+    type Weights = int8x16_t;
     type Dots = int32x4_t;
+    type Acc = int32x4_t;
     type Sums = float32x4_t;
-    const TILE: usize = 6;
+    const TILE: usize = 4;
+    const SME: bool = true;
 
     #[inline(always)]
     unsafe fn load_word(at: *const u8) -> int8x16_t {
@@ -31,26 +41,26 @@ impl super::Backend for Neon {
     }
 
     #[inline(always)]
-    fn nibbles(word: int8x16_t, part: usize) -> int8x16_t {
-        // SAFETY: NEON is always available on aarch64; no memory is accessed.
-        unsafe {
-            let word = vreinterpretq_u8_s8(word);
-            vreinterpretq_s8_u8(if part == 0 {
-                vandq_u8(word, vdupq_n_u8(0x0f))
-            } else {
-                vshrq_n_u8::<4>(word)
-            })
-        }
+    fn prepare_weights<const SIGNED_Q7: bool>(chunk: int8x16_t) -> int8x16_t {
+        chunk
     }
 
     #[inline(always)]
-    fn bit_pairs(word: int8x16_t, part: usize) -> int8x16_t {
-        // SAFETY: NEON is always available on aarch64; no memory is accessed. A negative count
-        // shifts right.
-        unsafe {
-            let shifted = vshlq_u8(vreinterpretq_u8_s8(word), vdupq_n_s8(-2 * part as i8));
-            vreinterpretq_s8_u8(vandq_u8(shifted, vdupq_n_u8(0b11)))
-        }
+    fn splat_u8(byte: u8) -> int8x16_t {
+        // SAFETY: NEON is always available on aarch64.
+        unsafe { vdupq_n_s8(byte as i8) }
+    }
+
+    #[inline(always)]
+    fn and_chunk(left: int8x16_t, right: int8x16_t) -> int8x16_t {
+        // SAFETY: NEON is always available on aarch64.
+        unsafe { vandq_s8(left, right) }
+    }
+
+    #[inline(always)]
+    fn shr_chunk<const BITS: i32>(word: int8x16_t) -> int8x16_t {
+        // SAFETY: NEON is always available on aarch64.
+        unsafe { vreinterpretq_s8_u8(vshrq_n_u8::<BITS>(vreinterpretq_u8_s8(word))) }
     }
 
     #[inline(always)]
@@ -71,33 +81,54 @@ impl super::Backend for Neon {
         unsafe { vdupq_n_f32(0.0) }
     }
 
+    #[inline(always)]
     fn absmax(x: &[f32]) -> f32 {
         assert!(x.len() >= 32, "one block");
         // SAFETY: 32 readable f32s (asserted); NEON loads are unaligned.
         unsafe {
-            let lanes: [float32x4_t; 8] = std::array::from_fn(|i| vld1q_f32(x.as_ptr().add(4 * i)));
-            let max = lanes.iter().fold(vdupq_n_f32(0.0), |max, &lane| {
-                vmaxq_f32(max, vabsq_f32(lane))
-            });
-            vmaxvq_f32(max)
+            let lanes: [float32x4_t; 8] =
+                std::array::from_fn(|i| vabsq_f32(vld1q_f32(x.as_ptr().add(4 * i))));
+            let first = vmaxq_f32(lanes[0], lanes[1]);
+            let second = vmaxq_f32(lanes[2], lanes[3]);
+            let third = vmaxq_f32(lanes[4], lanes[5]);
+            let fourth = vmaxq_f32(lanes[6], lanes[7]);
+            vmaxvq_f32(vmaxq_f32(
+                vmaxq_f32(first, second),
+                vmaxq_f32(third, fourth),
+            ))
         }
     }
 
     fn maximum(x: &[f32]) -> f32 {
-        let (chunks, rest) = x.as_chunks::<4>();
-        // SAFETY: four readable f32s per chunk; NEON loads are unaligned.
+        let (runs, rest) = x.as_chunks::<16>();
+        // SAFETY: 16 readable f32s per run; NEON loads are unaligned.
         let head = unsafe {
-            let max = chunks
-                .iter()
-                .fold(vdupq_n_f32(f32::NEG_INFINITY), |max, chunk| {
-                    vmaxq_f32(max, vld1q_f32(chunk.as_ptr()))
-                });
-            vmaxvq_f32(max)
+            let mut maxima = [vdupq_n_f32(f32::NEG_INFINITY); 4];
+            for run in runs {
+                for (max, quad) in maxima.iter_mut().zip(run.as_chunks::<4>().0) {
+                    *max = vmaxq_f32(*max, vld1q_f32(quad.as_ptr()));
+                }
+            }
+            let [first, second, third, fourth] = maxima;
+            vmaxvq_f32(vmaxq_f32(
+                vmaxq_f32(first, second),
+                vmaxq_f32(third, fourth),
+            ))
         };
         rest.iter().fold(head, |max, &value| max.max(value))
     }
 
+    #[inline(always)]
     fn quantize_block(x: &[f32], scale: f32, out: &mut [i8]) -> i32 {
+        if scale.abs() >= f32::MIN_POSITIVE {
+            Self::quantize_block_inv(x, 1.0 / scale, out)
+        } else {
+            quantize_block_subnormal(x, scale, out)
+        }
+    }
+
+    #[inline(always)]
+    fn quantize_block_inv(x: &[f32], inv_scale: f32, out: &mut [i8]) -> i32 {
         assert!(
             x.len() >= 32 && out.len() >= 32,
             "one block in, one block out"
@@ -105,27 +136,24 @@ impl super::Backend for Neon {
         // SAFETY: 32 readable f32s and 32 writable bytes (asserted); NEON loads and stores are
         // unaligned.
         unsafe {
-            let levels: [int32x4_t; 8] = std::array::from_fn(|i| {
+            let rounding = vdupq_n_f32(ROUNDING);
+            let inv_vec = vdupq_n_f32(inv_scale);
+            let levels: [float32x4_t; 8] = std::array::from_fn(|i| {
                 let lane = vld1q_f32(x.as_ptr().add(4 * i));
-                vcvtq_s32_f32(vrndnq_f32(vdivq_f32(lane, vdupq_n_f32(scale))))
+                vfmaq_f32(rounding, lane, inv_vec)
             });
-            let narrow = |quarter: &[int32x4_t]| {
-                vcombine_s8(
-                    vqmovn_s16(vcombine_s16(vqmovn_s32(quarter[0]), vqmovn_s32(quarter[1]))),
-                    vqmovn_s16(vcombine_s16(vqmovn_s32(quarter[2]), vqmovn_s32(quarter[3]))),
-                )
-            };
-            vst1q_s8(out.as_mut_ptr(), narrow(&levels[..4]));
-            vst1q_s8(out.as_mut_ptr().add(16), narrow(&levels[4..]));
-            let sums = levels
-                .iter()
-                .fold(vdupq_n_s32(0), |sums, &level| vaddq_s32(sums, level));
-            vaddvq_s32(sums)
+            store_and_sum_levels(levels, out)
         }
     }
 
     #[inline(always)]
-    fn seed(correction: i32) -> int32x4_t {
+    fn add_dots(left: int32x4_t, right: int32x4_t) -> int32x4_t {
+        // SAFETY: NEON is always available on aarch64.
+        unsafe { vaddq_s32(left, right) }
+    }
+
+    #[inline(always)]
+    fn seed<const SIGNED_Q7: bool>(correction: i32) -> int32x4_t {
         // SAFETY: NEON is always available on aarch64; no memory is accessed.
         unsafe { vdupq_n_s32(correction) }
     }
@@ -137,11 +165,27 @@ impl super::Backend for Neon {
     }
 
     #[inline(always)]
+    fn zero_acc() -> int32x4_t {
+        // SAFETY: NEON is always available on aarch64.
+        unsafe { vdupq_n_s32(0) }
+    }
+
+    #[inline(always)]
+    fn dot_acc(acc: int32x4_t, activations: int8x16_t, weights: int8x16_t) -> int32x4_t {
+        Self::dot(acc, activations, weights)
+    }
+
+    #[inline(always)]
+    fn flush_acc(dots: int32x4_t, acc: int32x4_t) -> int32x4_t {
+        // SAFETY: NEON is always available on aarch64.
+        unsafe { vaddq_s32(dots, acc) }
+    }
+
+    #[inline(always)]
     fn scale(
         sums: float32x4_t,
         dots: int32x4_t,
-        column_scales: float32x4_t,
-        row_scale: f32,
+        (column_scales, row_scale): (float32x4_t, f32),
     ) -> float32x4_t {
         // SAFETY: NEON is always available on aarch64; no memory is accessed.
         unsafe {
@@ -177,11 +221,10 @@ impl super::Backend for Neon {
     }
 
     fn gelu_tanh_sweep(x: &mut [f32]) {
-        // SAFETY: NEON is always available on aarch64; no memory is accessed. No fused
-        // multiply-add, so the rounding is the scalar's.
+        // SAFETY: NEON is always available on aarch64; no memory is accessed.
         let lanes = |x: float32x4_t| unsafe {
-            let cubic = vmulq_f32(vmulq_f32(vmulq_n_f32(x, GELU_TANH_CUBIC), x), x);
-            let inner = vmulq_n_f32(vaddq_f32(x, cubic), GELU_TANH_SCALE);
+            let scaled_square = vmulq_f32(vmulq_n_f32(x, GELU_TANH_CUBIC), x);
+            let inner = vmulq_n_f32(vfmaq_f32(x, scaled_square, x), GELU_TANH_SCALE);
             let exps = exp(vmulq_n_f32(inner, -2.0));
             vdivq_f32(x, vaddq_f32(vdupq_n_f32(1.0), exps))
         };
@@ -195,6 +238,293 @@ impl super::Backend for Neon {
             vdivq_f32(x, vaddq_f32(vdupq_n_f32(1.0), exps))
         };
         activate(x, lanes, silu);
+    }
+
+    fn gelu_erf_sweep(x: &mut [f32]) {
+        // SAFETY: NEON is always available on aarch64; no memory is accessed.
+        let lanes = |x: float32x4_t| unsafe {
+            let scaled = vmaxq_f32(
+                vminq_f32(
+                    vmulq_n_f32(x, std::f32::consts::FRAC_1_SQRT_2),
+                    vdupq_n_f32(ERF_LIMIT),
+                ),
+                vdupq_n_f32(-ERF_LIMIT),
+            );
+            let square = vmulq_f32(scaled, scaled);
+            let mut num = vdupq_n_f32(ERF_NUMERATOR[0]);
+            for &term in &ERF_NUMERATOR[1..] {
+                num = vfmaq_f32(vdupq_n_f32(term), num, square);
+            }
+            let mut den = vdupq_n_f32(ERF_DENOMINATOR[0]);
+            for &term in &ERF_DENOMINATOR[1..] {
+                den = vfmaq_f32(vdupq_n_f32(term), den, square);
+            }
+            let erf = vdivq_f32(vmulq_f32(scaled, num), den);
+            vmulq_f32(vmulq_n_f32(x, 0.5), vaddq_f32(vdupq_n_f32(1.0), erf))
+        };
+        activate(x, lanes, gelu_erf);
+    }
+
+    fn elu_sweep(x: &mut [f32]) {
+        // SAFETY: NEON is always available on aarch64; no memory is accessed.
+        let lanes = |x: float32x4_t| unsafe {
+            let zero = vdupq_n_f32(0.0);
+            let negative = vsubq_f32(exp(vminq_f32(x, zero)), vdupq_n_f32(1.0));
+            vbslq_f32(vcgtq_f32(x, zero), x, negative)
+        };
+        activate(x, lanes, elu);
+    }
+
+    fn hard_swish_sweep(x: &mut [f32]) {
+        // SAFETY: NEON is always available on aarch64; no memory is accessed.
+        let lanes = |x: float32x4_t| unsafe {
+            let inner = vfmaq_f32(vdupq_n_f32(0.5), x, vdupq_n_f32(HARD_SWISH_SLOPE));
+            let clamped = vmaxq_f32(vminq_f32(inner, vdupq_n_f32(1.0)), vdupq_n_f32(0.0));
+            vmulq_f32(x, clamped)
+        };
+        activate(x, lanes, hard_swish);
+    }
+
+    fn quick_gelu_sweep(x: &mut [f32]) {
+        // SAFETY: NEON is always available on aarch64; no memory is accessed.
+        let lanes = |x: float32x4_t| unsafe {
+            let exps = exp(vmulq_n_f32(x, -QUICK_GELU_SHARPNESS));
+            vdivq_f32(x, vaddq_f32(vdupq_n_f32(1.0), exps))
+        };
+        activate(x, lanes, quick_gelu);
+    }
+
+    fn scale_f32(x: &mut [f32], factor: f32) {
+        let (runs, tail) = x.as_chunks_mut::<{ 4 * LANES }>();
+        for run in runs {
+            // SAFETY: 16 f32s of `run`, read then written; NEON loads/stores are unaligned.
+            unsafe {
+                let ptr = run.as_mut_ptr();
+                for offset in 0..4 {
+                    let slot = ptr.add(offset * LANES);
+                    vst1q_f32(slot, vmulq_n_f32(vld1q_f32(slot), factor));
+                }
+            }
+        }
+        let (quads, rest) = tail.as_chunks_mut::<LANES>();
+        for quad in quads {
+            // SAFETY: 4 f32s of `quad`, read then written; NEON loads/stores are unaligned.
+            unsafe {
+                let slot = quad.as_mut_ptr();
+                vst1q_f32(slot, vmulq_n_f32(vld1q_f32(slot), factor));
+            }
+        }
+        for value in rest {
+            *value *= factor;
+        }
+    }
+
+    fn scale_mul_f32(x: &[f32], weight: &[f32], factor: f32, out: &mut [f32]) {
+        assert!(x.len() == weight.len() && x.len() == out.len());
+        let chunks = x.len() / 4;
+        for chunk in 0..chunks {
+            let at = chunk * 4;
+            // SAFETY: at + 4 ≤ len for every slice (asserted equal); NEON loads/stores unaligned.
+            unsafe {
+                let value = vld1q_f32(x.as_ptr().add(at));
+                let scale = vld1q_f32(weight.as_ptr().add(at));
+                vst1q_f32(
+                    out.as_mut_ptr().add(at),
+                    vmulq_f32(vmulq_n_f32(value, factor), scale),
+                );
+            }
+        }
+        for i in chunks * 4..x.len() {
+            out[i] = x[i] * factor * weight[i];
+        }
+    }
+
+    fn affine_norm_f32(
+        x: &[f32],
+        (mean, inverse): (f32, f32),
+        (weight, bias): (&[f32], &[f32]),
+        out: &mut [f32],
+    ) {
+        assert!(x.len() == weight.len() && x.len() == bias.len() && x.len() == out.len());
+        let chunks = x.len() / 4;
+        for chunk in 0..chunks {
+            let at = chunk * 4;
+            // SAFETY: at + 4 ≤ len for every slice (asserted equal); NEON loads/stores unaligned.
+            unsafe {
+                let value = vld1q_f32(x.as_ptr().add(at));
+                let scale = vld1q_f32(weight.as_ptr().add(at));
+                let shift = vld1q_f32(bias.as_ptr().add(at));
+                let centered = vmulq_n_f32(vsubq_f32(value, vdupq_n_f32(mean)), inverse);
+                vst1q_f32(
+                    out.as_mut_ptr().add(at),
+                    vaddq_f32(vmulq_f32(centered, scale), shift),
+                );
+            }
+        }
+        for i in chunks * 4..x.len() {
+            out[i] = (x[i] - mean) * inverse * weight[i] + bias[i];
+        }
+    }
+
+    fn rope_half(first: &mut [f32], second: &mut [f32], cos: &[f32], sin: &[f32]) {
+        assert!(
+            first.len() == second.len() && first.len() == cos.len() && first.len() == sin.len()
+        );
+        let chunks = first.len() / 4;
+        for chunk in 0..chunks {
+            let at = chunk * 4;
+            // SAFETY: at + 4 ≤ len for every slice (asserted equal); NEON loads/stores unaligned.
+            unsafe {
+                let left = vld1q_f32(first.as_ptr().add(at));
+                let right = vld1q_f32(second.as_ptr().add(at));
+                let cos_vec = vld1q_f32(cos.as_ptr().add(at));
+                let sin_vec = vld1q_f32(sin.as_ptr().add(at));
+                let out_first = vsubq_f32(vmulq_f32(left, cos_vec), vmulq_f32(right, sin_vec));
+                let out_second = vaddq_f32(vmulq_f32(right, cos_vec), vmulq_f32(left, sin_vec));
+                vst1q_f32(first.as_mut_ptr().add(at), out_first);
+                vst1q_f32(second.as_mut_ptr().add(at), out_second);
+            }
+        }
+        for i in chunks * 4..first.len() {
+            let (left, right) = (first[i], second[i]);
+            first[i] = left * cos[i] - right * sin[i];
+            second[i] = right * cos[i] + left * sin[i];
+        }
+    }
+
+    fn rope_interleaved(head: &mut [f32], cos: &[f32], sin: &[f32]) {
+        let pairs = cos.len();
+        assert!(head.len() >= pairs * 2 && sin.len() == pairs);
+        let chunks = pairs / 4;
+        for chunk in 0..chunks {
+            let at = chunk * 4;
+            // SAFETY: at + 4 ≤ pairs and (at + 4)·2 ≤ head.len() (asserted).
+            unsafe {
+                let float32x4x2_t(left, right) = vld2q_f32(head.as_ptr().add(at * 2));
+                let cos_vec = vld1q_f32(cos.as_ptr().add(at));
+                let sin_vec = vld1q_f32(sin.as_ptr().add(at));
+                let rot_x = vsubq_f32(vmulq_f32(left, cos_vec), vmulq_f32(right, sin_vec));
+                let rot_y = vaddq_f32(vmulq_f32(right, cos_vec), vmulq_f32(left, sin_vec));
+                vst2q_f32(head.as_mut_ptr().add(at * 2), float32x4x2_t(rot_x, rot_y));
+            }
+        }
+        for i in chunks * 4..pairs {
+            let (left, right) = (head[2 * i], head[2 * i + 1]);
+            head[2 * i] = left * cos[i] - right * sin[i];
+            head[2 * i + 1] = right * cos[i] + left * sin[i];
+        }
+    }
+
+    fn mul_add_f32(out: &mut [f32], input: &[f32], weight: &[f32]) {
+        let len = out.len();
+        assert!(input.len() >= len && weight.len() >= len);
+        let mut at = 0;
+        while at + 16 <= len {
+            // SAFETY: at + 16 ≤ len for every slice (asserted); NEON loads/stores are unaligned.
+            unsafe {
+                for offset in [0, 4, 8, 12] {
+                    let dst = out.as_mut_ptr().add(at + offset);
+                    let value = vld1q_f32(input.as_ptr().add(at + offset));
+                    let factor = vld1q_f32(weight.as_ptr().add(at + offset));
+                    vst1q_f32(dst, vfmaq_f32(vld1q_f32(dst), value, factor));
+                }
+            }
+            at += 16;
+        }
+        while at + 4 <= len {
+            // SAFETY: at + 4 ≤ len for every slice (asserted); NEON loads/stores are unaligned.
+            unsafe {
+                let dst = out.as_mut_ptr().add(at);
+                let value = vld1q_f32(input.as_ptr().add(at));
+                let factor = vld1q_f32(weight.as_ptr().add(at));
+                vst1q_f32(dst, vfmaq_f32(vld1q_f32(dst), value, factor));
+            }
+            at += 4;
+        }
+        for i in at..len {
+            out[i] = fma(input[i], weight[i], out[i]);
+        }
+    }
+
+    fn glu_f32(values: &[f32], gates: &[f32], out: &mut [f32]) {
+        let len = out.len();
+        assert!(
+            values.len() == len && gates.len() == len,
+            "glu slices of equal length"
+        );
+        let mut at = 0;
+        while at + 16 <= len {
+            // SAFETY: at + 16 ≤ len for every slice (asserted equal); NEON loads/stores unaligned.
+            unsafe {
+                let one = vdupq_n_f32(1.0);
+                let results: [float32x4_t; 4] = std::array::from_fn(|quad| {
+                    let offset = at + quad * 4;
+                    let value = vld1q_f32(values.as_ptr().add(offset));
+                    let gate = vld1q_f32(gates.as_ptr().add(offset));
+                    vdivq_f32(value, vaddq_f32(one, exp(vnegq_f32(gate))))
+                });
+                for (quad, result) in results.into_iter().enumerate() {
+                    vst1q_f32(out.as_mut_ptr().add(at + quad * 4), result);
+                }
+            }
+            at += 16;
+        }
+        while at + 4 <= len {
+            // SAFETY: at + 4 ≤ len for every slice (asserted equal); NEON loads/stores unaligned.
+            unsafe {
+                let value = vld1q_f32(values.as_ptr().add(at));
+                let gate = vld1q_f32(gates.as_ptr().add(at));
+                let denom = vaddq_f32(vdupq_n_f32(1.0), exp(vnegq_f32(gate)));
+                vst1q_f32(out.as_mut_ptr().add(at), vdivq_f32(value, denom));
+            }
+            at += 4;
+        }
+        for i in at..len {
+            out[i] = values[i] / (1.0 + crate::ops::exp(-gates[i]));
+        }
+    }
+
+    fn depthwise_quad(
+        kernel: DepthwiseKernel<'_>,
+        input: &[f32],
+        pixel_stride: usize,
+        out: &mut [f32],
+    ) {
+        let channels = kernel.bias.len();
+        let max_offset = kernel.offsets.iter().copied().fold(0, usize::max);
+        assert!(
+            out.len() >= DOTS * channels
+                && kernel.taps.len() >= kernel.offsets.len() * channels
+                && input.len() >= max_offset + (DOTS - 1) * pixel_stride + channels,
+            "depthwise quad bounds"
+        );
+        let mut channel = 0;
+        while channel + 16 <= channels {
+            // SAFETY: bounds checked above for `channel + 16 <= channels` and every tap/pixel.
+            unsafe { depthwise_quad_step::<4>(&kernel, input, pixel_stride, channel, out) };
+            channel += 16;
+        }
+        while channel + 8 <= channels {
+            // SAFETY: bounds checked above for `channel + 8 <= channels` and every tap/pixel.
+            unsafe { depthwise_quad_step::<2>(&kernel, input, pixel_stride, channel, out) };
+            channel += 8;
+        }
+        while channel + 4 <= channels {
+            // SAFETY: bounds checked above for `channel + 4 <= channels` and every tap/pixel.
+            unsafe { depthwise_quad_step::<1>(&kernel, input, pixel_stride, channel, out) };
+            channel += 4;
+        }
+        for channel in channel..channels {
+            for pixel in 0..DOTS {
+                let mut sum = kernel.bias[channel];
+                for (tap, &offset) in kernel.offsets.iter().enumerate() {
+                    let value = input[offset + pixel * pixel_stride + channel];
+                    let weight = kernel.taps[tap * channels + channel];
+                    sum = fma(value, weight, sum);
+                }
+                out[pixel * channels + channel] = sum;
+            }
+        }
     }
 
     fn axpy_f32_many(out: &mut [f32], weights: [f32; DOTS], rights: [&[f32]; DOTS]) {
@@ -289,11 +619,61 @@ impl super::Backend for Neon {
         }
         out
     }
+
+    fn dot_f32_tile<const ROWS: usize>(
+        weights: [&[f32]; LANES],
+        activations: [&[f32]; ROWS],
+    ) -> [[f32; LANES]; ROWS] {
+        let width = weights[0].len();
+        assert!(
+            weights.iter().all(|row| row.len() == width)
+                && activations.iter().all(|row| row.len() == width),
+            "dot products of equal lengths"
+        );
+        let chunks = width / 4;
+        // SAFETY: chunk·4 + 4 ≤ width for every slice (asserted equal); NEON loads are unaligned.
+        let heads = unsafe {
+            let mut sums = [[vdupq_n_f32(0.0); LANES]; ROWS];
+            for chunk in 0..chunks {
+                let weight_lanes: [float32x4_t; LANES] =
+                    std::array::from_fn(|col| vld1q_f32(weights[col].as_ptr().add(chunk * 4)));
+                for (row_sums, row) in sums.iter_mut().zip(activations) {
+                    let act = vld1q_f32(row.as_ptr().add(chunk * 4));
+                    for (sum, &weight) in row_sums.iter_mut().zip(&weight_lanes) {
+                        *sum = vfmaq_f32(*sum, weight, act);
+                    }
+                }
+            }
+            sums.map(|row_sums| row_sums.map(|sum| vaddvq_f32(sum)))
+        };
+        let mut out = [[0.0; LANES]; ROWS];
+        for ((out_row, head_row), row) in out.iter_mut().zip(heads).zip(activations) {
+            let act_tail = &row[chunks * 4..];
+            for ((slot, head), weight) in out_row.iter_mut().zip(head_row).zip(weights) {
+                let tail = weight[chunks * 4..].iter().zip(act_tail);
+                *slot = head + tail.map(|(x, y)| x * y).sum::<f32>();
+            }
+        }
+        out
+    }
 }
 
-/// `x[i] = scalar(x[i])`, four at a time through `lanes`, which is `scalar` on every lane.
+/// `x[i] = scalar(x[i])`, sixteen then four at a time through `lanes`, which is `scalar` on
+/// every lane.
 fn activate(x: &mut [f32], lanes: impl Fn(float32x4_t) -> float32x4_t, scalar: fn(f32) -> f32) {
-    let (quads, rest) = x.as_chunks_mut::<LANES>();
+    let (runs, tail) = x.as_chunks_mut::<{ 4 * LANES }>();
+    for run in runs {
+        // SAFETY: 16 f32s of `run`, read then written; NEON loads and stores are unaligned.
+        unsafe {
+            let ptr = run.as_mut_ptr();
+            let results: [float32x4_t; 4] =
+                std::array::from_fn(|quad| lanes(vld1q_f32(ptr.add(quad * LANES))));
+            for (quad, result) in results.into_iter().enumerate() {
+                vst1q_f32(ptr.add(quad * LANES), result);
+            }
+        }
+    }
+    let (quads, rest) = tail.as_chunks_mut::<LANES>();
     for quad in quads {
         // SAFETY: the four f32s of `quad`, read then written; NEON loads and stores are
         // unaligned.
@@ -301,6 +681,46 @@ fn activate(x: &mut [f32], lanes: impl Fn(float32x4_t) -> float32x4_t, scalar: f
     }
     for value in rest {
         *value = scalar(*value);
+    }
+}
+
+/// Accumulates `VECS · 4` channels from `channel` across all taps for 4 consecutive pixels in
+/// registers, loading each tap's weights once.
+///
+/// # Safety
+/// Caller asserted `channel + VECS * 4 <= channels` and slice bounds for every tap and pixel.
+#[inline(always)]
+unsafe fn depthwise_quad_step<const VECS: usize>(
+    kernel: &DepthwiseKernel<'_>,
+    input: &[f32],
+    pixel_stride: usize,
+    channel: usize,
+    out: &mut [f32],
+) {
+    let channels = kernel.bias.len();
+    // SAFETY: bounds guaranteed by caller.
+    unsafe {
+        let bias: [float32x4_t; VECS] =
+            std::array::from_fn(|vec| vld1q_f32(kernel.bias.as_ptr().add(channel + vec * 4)));
+        let mut acc = [bias; DOTS];
+        for (tap, &offset) in kernel.offsets.iter().enumerate() {
+            let weight_base = kernel.taps.as_ptr().add(tap * channels + channel);
+            let weights: [float32x4_t; VECS] =
+                std::array::from_fn(|vec| vld1q_f32(weight_base.add(vec * 4)));
+            for (pixel, row_acc) in acc.iter_mut().enumerate() {
+                let src_base = input.as_ptr().add(offset + pixel * pixel_stride + channel);
+                for (vec, (slot, &weight)) in row_acc.iter_mut().zip(&weights).enumerate() {
+                    let value = vld1q_f32(src_base.add(vec * 4));
+                    *slot = vfmaq_f32(*slot, value, weight);
+                }
+            }
+        }
+        for (pixel, row_acc) in acc.into_iter().enumerate() {
+            let dst_base = out.as_mut_ptr().add(pixel * channels + channel);
+            for (vec, values) in row_acc.into_iter().enumerate() {
+                vst1q_f32(dst_base.add(vec * 4), values);
+            }
+        }
     }
 }
 
@@ -313,12 +733,19 @@ fn sweep(
     unsafe {
         let shift = vdupq_n_f32(shift);
         let mut sums = [vdupq_n_f32(0.0); EXP_RUN / 4];
-        for run in x.as_chunks_mut::<EXP_RUN>().0 {
-            for (half, sum) in run.as_chunks_mut::<4>().0.iter_mut().zip(&mut sums) {
-                let exps = exponential(vsubq_f32(vld1q_f32(half.as_ptr()), shift));
-                vst1q_f32(half.as_mut_ptr(), exps);
-                *sum = vaddq_f32(*sum, exps);
-            }
+        let (pairs, tail) = x.as_chunks_mut::<{ 2 * EXP_RUN }>();
+        for pair in pairs {
+            let [first_low, first_high, second_low, second_high] =
+                exp_quads(pair, shift, &exponential);
+            sums[0] = vaddq_f32(sums[0], first_low);
+            sums[1] = vaddq_f32(sums[1], first_high);
+            sums[0] = vaddq_f32(sums[0], second_low);
+            sums[1] = vaddq_f32(sums[1], second_high);
+        }
+        if let Some(run) = tail.first_chunk_mut::<EXP_RUN>() {
+            let [low, high] = exp_quads(run, shift, &exponential);
+            sums[0] = vaddq_f32(sums[0], low);
+            sums[1] = vaddq_f32(sums[1], high);
         }
         let [low, high] = sums.map(Neon::lanes);
         [
@@ -327,7 +754,25 @@ fn sweep(
     }
 }
 
-/// `ops::exp` on four lanes, operation for operation (no fused multiply-adds).
+fn exp_quads<const QUADS: usize>(
+    x: &mut [f32],
+    shift: float32x4_t,
+    exponential: impl Fn(float32x4_t) -> float32x4_t,
+) -> [float32x4_t; QUADS] {
+    let quads = x.as_chunks_mut::<4>().0;
+    std::array::from_fn(|index| {
+        let quad = &mut quads[index];
+        // SAFETY: the four f32s of `quad`, read then written; NEON loads and stores are
+        // unaligned.
+        unsafe {
+            let exps = exponential(vsubq_f32(vld1q_f32(quad.as_ptr()), shift));
+            vst1q_f32(quad.as_mut_ptr(), exps);
+            exps
+        }
+    })
+}
+
+/// `ops::exp` on four lanes, operation for operation.
 ///
 /// # Safety
 /// NEON is always available on aarch64; no memory is accessed.
@@ -336,15 +781,15 @@ unsafe fn exp(x: float32x4_t) -> float32x4_t {
     unsafe {
         let x = vmaxq_f32(vminq_f32(x, vdupq_n_f32(EXP_MAX)), vdupq_n_f32(EXP_MIN));
         let exponent = vrndnq_f32(vmulq_n_f32(x, std::f32::consts::LOG2_E));
-        let remainder = vsubq_f32(x, vmulq_n_f32(exponent, LN2_HIGH));
-        let remainder = vsubq_f32(remainder, vmulq_n_f32(exponent, LN2_LOW));
+        let remainder = vfmsq_f32(x, exponent, vdupq_n_f32(std::f32::consts::LN_2));
+        let one = vdupq_n_f32(1.0);
         let mut poly = vdupq_n_f32(EXP_POLYNOMIAL[0]);
         for &coefficient in &EXP_POLYNOMIAL[1..] {
-            poly = vaddq_f32(vmulq_f32(poly, remainder), vdupq_n_f32(coefficient));
+            poly = vfmaq_f32(vdupq_n_f32(coefficient), poly, remainder);
         }
-        let poly = vmulq_f32(vmulq_f32(poly, remainder), remainder);
-        let poly = vaddq_f32(vaddq_f32(poly, remainder), vdupq_n_f32(1.0));
-        vmulq_f32(poly, power_of_two(exponent))
+        poly = vfmaq_f32(one, poly, remainder);
+        poly = vfmaq_f32(one, poly, remainder);
+        times_power_of_two(poly, exponent)
     }
 }
 
@@ -363,15 +808,66 @@ unsafe fn exp_fast(x: float32x4_t) -> float32x4_t {
         for &coefficient in &EXP_TAYLOR[1..] {
             poly = vfmaq_f32(vdupq_n_f32(coefficient), poly, remainder);
         }
-        vmulq_f32(poly, power_of_two(exponent))
+        times_power_of_two(poly, exponent)
     }
 }
 
-// The lanes of `exponent` are integral.
-unsafe fn power_of_two(exponent: float32x4_t) -> float32x4_t {
+// `value · 2^exponent` as integer exponent addition (both operands stay normal inside the clamps).
+unsafe fn times_power_of_two(value: float32x4_t, exponent: float32x4_t) -> float32x4_t {
     // SAFETY: forwarded from the caller.
     unsafe {
-        let bits = vshlq_n_s32::<23>(vaddq_s32(vcvtq_s32_f32(exponent), vdupq_n_s32(EXP_BIAS)));
-        vreinterpretq_f32_s32(bits)
+        let shifted = vshlq_n_s32::<23>(vcvtq_s32_f32(exponent));
+        vreinterpretq_f32_s32(vaddq_s32(vreinterpretq_s32_f32(value), shifted))
+    }
+}
+
+/// # Safety
+/// Caller asserted `out.len() >= 32`.
+#[inline(always)]
+unsafe fn store_and_sum_levels(levels: [float32x4_t; 8], out: &mut [i8]) -> i32 {
+    // SAFETY: forwarded from the caller.
+    unsafe {
+        let narrow = |quarter: &[float32x4_t]| {
+            let low = vuzp1q_u16(
+                vreinterpretq_u16_f32(quarter[0]),
+                vreinterpretq_u16_f32(quarter[1]),
+            );
+            let high = vuzp1q_u16(
+                vreinterpretq_u16_f32(quarter[2]),
+                vreinterpretq_u16_f32(quarter[3]),
+            );
+            vreinterpretq_s8_u8(vuzp1q_u8(
+                vreinterpretq_u8_u16(low),
+                vreinterpretq_u8_u16(high),
+            ))
+        };
+        vst1q_s8(out.as_mut_ptr(), narrow(&levels[..4]));
+        vst1q_s8(out.as_mut_ptr().add(16), narrow(&levels[4..]));
+        let ints: [int32x4_t; 8] = levels.map(|level| vreinterpretq_s32_f32(level));
+        let sums = vaddq_s32(
+            vaddq_s32(vaddq_s32(ints[0], ints[1]), vaddq_s32(ints[2], ints[3])),
+            vaddq_s32(vaddq_s32(ints[4], ints[5]), vaddq_s32(ints[6], ints[7])),
+        );
+        vaddvq_s32(sums).wrapping_sub((ROUNDING.to_bits() as i32).wrapping_mul(BLOCK as i32))
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn quantize_block_subnormal(x: &[f32], scale: f32, out: &mut [i8]) -> i32 {
+    assert!(
+        x.len() >= 32 && out.len() >= 32,
+        "one block in, one block out"
+    );
+    // SAFETY: 32 readable f32s and 32 writable bytes (asserted); NEON loads and stores are
+    // unaligned.
+    unsafe {
+        let scale_vec = vdupq_n_f32(scale);
+        let rounding = vdupq_n_f32(ROUNDING);
+        let levels: [float32x4_t; 8] = std::array::from_fn(|i| {
+            let lane = vld1q_f32(x.as_ptr().add(4 * i));
+            vaddq_f32(vdivq_f32(lane, scale_vec), rounding)
+        });
+        store_and_sum_levels(levels, out)
     }
 }

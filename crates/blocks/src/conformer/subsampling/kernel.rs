@@ -5,6 +5,7 @@ use std::ops::Range;
 
 use bundle::{Load, Scope, Store};
 use kernels::Vector;
+use kernels::ops::mul_add_f32;
 
 use super::Shape;
 
@@ -71,11 +72,14 @@ impl Kernel {
         let (side, stride, padding) = (shape.kernel, shape.stride, shape.kernel / 2);
         let channels = sums.len();
         sums.copy_from_slice(self.bias.values());
-        for tap in 0..side * side {
-            let source = (stride * row + tap / side).checked_sub(padding);
-            let at = (stride * column + tap % side).checked_sub(padding);
-            if let Some(x) = input.at(source, at) {
-                accumulate(sums, &taps[tap * channels..(tap + 1) * channels], x);
+        for dy in 0..side {
+            let source = (stride * row + dy).checked_sub(padding);
+            for dx in 0..side {
+                let at = (stride * column + dx).checked_sub(padding);
+                if let Some(x) = input.at(source, at) {
+                    let tap = dy * side + dx;
+                    accumulate(sums, &taps[tap * channels..(tap + 1) * channels], x);
+                }
             }
         }
     }
@@ -89,9 +93,7 @@ fn accumulate(sums: &mut [f32], weights: &[f32], x: &[f32]) {
         }
         return;
     }
-    for ((sum, weight), value) in sums.iter_mut().zip(weights).zip(x) {
-        *sum += weight * value;
-    }
+    mul_add_f32(sums, weights, x);
 }
 
 impl Load for Kernel {

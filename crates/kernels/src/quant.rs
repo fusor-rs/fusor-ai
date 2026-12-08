@@ -94,6 +94,17 @@ fn code_position(format: QuantFormat, lane: usize, input: usize) -> (usize, u32)
     (byte, (bits * (chunk / words)) as u32)
 }
 
+/// Sets row `lane` of a `Q7b32` quad block directly (zero shift, 8 contiguous 4-byte chunks).
+pub(crate) fn pack_q7_lane(lane: usize, levels: &[i8; BLOCK], quad: &mut [u8]) {
+    for (chunk, src) in levels.as_chunks::<CHUNK_INPUTS>().0.iter().enumerate() {
+        let at = chunk * WORD + lane * CHUNK_INPUTS;
+        let dst = &mut quad[at..at + CHUNK_INPUTS];
+        for (byte, &level) in dst.iter_mut().zip(src) {
+            *byte = q7_code(level);
+        }
+    }
+}
+
 /// Sets row `lane` of a quad block of `format`, whose bits are still zero, to one block of
 /// `codes`.
 pub(crate) fn pack_lane(format: QuantFormat, lane: usize, codes: &[u8], quad: &mut [u8]) {

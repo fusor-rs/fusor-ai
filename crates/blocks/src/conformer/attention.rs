@@ -1,6 +1,6 @@
 //! Transformer-XL relative-position attention and the sinusoids of its relative positions.
 
-use kernels::ops::{rope_inv_freq, softmax};
+use kernels::ops::{axpy_f32_many, rope_inv_freq, softmax};
 use kernels::{DOTS, dot_f32_many};
 
 use super::{Attention, Pass, Scratch, Shape};
@@ -147,7 +147,17 @@ impl Group {
         for out in outputs.iter_mut().flatten() {
             out.fill(0.0);
         }
-        for key in 0..frames {
+        let chunks = frames / DOTS;
+        for block in 0..chunks {
+            let first = block * DOTS;
+            let values = std::array::from_fn(|offset| self.row(shape, pass, (first + offset, 2)));
+            for (member, out) in outputs.iter_mut().flatten().enumerate() {
+                let weights =
+                    std::array::from_fn(|offset| scores[member * frames + first + offset]);
+                axpy_f32_many(out, weights, values);
+            }
+        }
+        for key in chunks * DOTS..frames {
             let value = self.row(shape, pass, (key, 2));
             for (member, out) in outputs.iter_mut().flatten().enumerate() {
                 let weight = scores[member * frames + key];

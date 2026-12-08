@@ -18,7 +18,9 @@ use crate::lm::{Steps, beam_search};
 use crate::math::encoder::HEIGHT as MATH_HEIGHT;
 use crate::math::{self, MATH_BATCHING, MATH_MIN, MATH_MIN_CONFIDENCE};
 use crate::model::{Group, Model};
-use crate::page::{VERTICAL, orientation_input, preview, skew, straightened, unrotate, upright};
+use crate::page::{
+    VERTICAL, orientation_input, preview, skew_on, straightened, unrotate, upright_on,
+};
 use crate::pipeline::Stage;
 use crate::plane::Scratch;
 use crate::reading::features;
@@ -291,7 +293,7 @@ impl Networks<'_> {
     /// The page turned upright and straightened.
     pub fn upright(&self, gray: &Pixels) -> Upright {
         let preview = preview(gray);
-        let degrees = skew(&preview);
+        let degrees = skew_on(self.team, &preview);
         let probabilities = self.orientation(&preview, degrees);
         let best = argmax(&probabilities);
         let turn = if probabilities[best] > ORIENT_MIN {
@@ -299,7 +301,7 @@ impl Networks<'_> {
         } else {
             0
         };
-        let (page, skew) = upright(gray, &preview, turn, degrees);
+        let (page, skew) = upright_on(self.team, gray, &preview, turn, degrees);
         Upright { page, turn, skew }
     }
 

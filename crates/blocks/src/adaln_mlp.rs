@@ -16,8 +16,8 @@
 use std::ops::Range;
 
 use bundle::{Load, Scope, Store, load_each};
-use kernels::ops::{layer_norm, silu};
-use kernels::{COLUMN_ALIGN, Linear, NARROW_COLUMN_ALIGN, QuantizedRows};
+use kernels::ops::{layer_norm, silu_sweep};
+use kernels::{COLUMN_ALIGN, Linear, NARROW_COLUMN_ALIGN, QUAD, QuantizedRows};
 use team::{Ctx, PerThread, SharedBuf};
 
 /// The dimensions of one head.
@@ -81,7 +81,6 @@ pub struct Buffers {
 #[derive(Default)]
 struct Scratch {
     normed: Vec<f32>,
-    activated: Vec<f32>,
     quant: QuantizedRows,
 }
 
@@ -104,11 +103,7 @@ impl AdalnMlp {
     /// after the caller's next barrier.
     pub fn forward(&self, ctx: &Ctx, buffers: &Buffers, condition: &[f32], noise: &[f32]) {
         let cols = ctx.split(self.shape.width, COLUMN_ALIGN);
-        let Scratch {
-            normed,
-            activated,
-            quant,
-        } = buffers.scratch.get(ctx);
+        let Scratch { normed, quant } = buffers.scratch.get(ctx);
         project(
             &self.cond,
             condition,
@@ -116,15 +111,14 @@ impl AdalnMlp {
             &buffers.condition,
             quant,
         );
+        silu_sweep(buffers.condition.part(cols.clone()));
         project(&self.input, noise, cols.clone(), &buffers.x, quant);
         ctx.barrier();
-        activated.clear();
-        activated.extend(buffers.condition.read().iter().map(|value| silu(*value)));
         let modulation_cols = ctx.split(self.shape.modulations(), COLUMN_ALIGN);
         let modulation = &buffers.modulation;
         project(
             &self.modulation,
-            activated,
+            buffers.condition.read(),
             modulation_cols,
             modulation,
             quant,
@@ -133,9 +127,7 @@ impl AdalnMlp {
         for (index, block) in self.blocks.iter().enumerate() {
             self.normalize(buffers, index, normed);
             project(&block.up, normed, cols.clone(), &buffers.hidden, quant);
-            for value in buffers.hidden.part(cols.clone()) {
-                *value = silu(*value);
-            }
+            silu_sweep(buffers.hidden.part(cols.clone()));
             ctx.barrier();
             self.gated_residual(buffers, index, cols.clone(), quant);
             ctx.barrier();
@@ -156,8 +148,11 @@ impl AdalnMlp {
         let gate = self.modulated(buffers, index, Modulated::Gate);
         let down = &self.blocks[index].down;
         let input = quant.input(&down.matrix(), buffers.hidden.read());
-        down.project(&input, cols, |_, col, value| {
-            buffers.x.set(col, buffers.x.get(col) + gate[col] * value);
+        down.project_quads(&input, cols, |_, first, values| {
+            let x = buffers.x.part(first..first + QUAD);
+            for ((slot, &scale), value) in x.iter_mut().zip(&gate[first..]).zip(values) {
+                *slot += scale * value;
+            }
         });
     }
 
@@ -192,7 +187,13 @@ fn project(
     quant: &mut QuantizedRows,
 ) {
     let input = quant.input(&linear.matrix(), x);
-    linear.project(&input, cols, |_, col, value| out.set(col, value));
+    if cols.start.is_multiple_of(QUAD) && cols.end.is_multiple_of(QUAD) {
+        linear.project_quads(&input, cols, |_, first, values| {
+            out.part(first..first + QUAD).copy_from_slice(&values);
+        });
+    } else {
+        linear.project(&input, cols, |_, col, value| out.set(col, value));
+    }
 }
 
 impl Load for AdalnMlp {

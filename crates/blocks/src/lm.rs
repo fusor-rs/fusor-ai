@@ -12,8 +12,11 @@ pub mod sampling;
 
 use bundle::{Load, Scope, Store};
 use kernels::ops::rms_norm;
-use kernels::{Linear, NARROW_COLUMN_ALIGN, QuantizedRows, Table, Vector};
+use kernels::{Linear, NARROW_COLUMN_ALIGN, QUAD, QuantizedRows, Table, Vector};
 use team::{Ctx, PerThread, SharedBuf, Team};
+
+/// Cap on threads for single-row decode: extra threads hit memory bandwidth and barrier cost.
+const DECODE_THREADS: usize = 8;
 
 use crate::rotary::Position;
 use crate::transformer::{self, Buffers, KvCache, Mask, Positioned, Span, Transformer};
@@ -160,9 +163,19 @@ impl Prediction {
             NARROW_COLUMN_ALIGN,
         );
         let cols = cols.start.min(vocabulary)..cols.end.min(vocabulary);
-        head.project(&input, cols, |_, col, value| {
-            self.logits.set(col, value);
-        });
+        let full_end = cols.end / QUAD * QUAD;
+        if cols.start < full_end {
+            head.project_quads(&input, cols.start..full_end, |_, first, values| {
+                self.logits
+                    .part(first..first + QUAD)
+                    .copy_from_slice(&values);
+            });
+        }
+        if full_end < cols.end {
+            head.project(&input, full_end..cols.end, |_, col, value| {
+                self.logits.set(col, value);
+            });
+        }
     }
 
     /// The most likely next token (the first of equals, as `argmax`).
@@ -218,7 +231,12 @@ impl Reader {
                 Positions::Given(positions) => Positions::Given(&positions[start..end]),
             };
             let last = end == count;
-            team.run(|ctx| {
+            let threads = if count == 1 {
+                team.threads().min(DECODE_THREADS)
+            } else {
+                team.threads()
+            };
+            team.run_on(threads, |ctx| {
                 self.forward(ctx, lm, span, positions);
                 if last {
                     self.predict(ctx, lm, end - start - 1);

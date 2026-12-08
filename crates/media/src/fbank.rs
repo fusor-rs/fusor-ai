@@ -14,6 +14,8 @@ use std::sync::Arc;
 use kernels::{dot_f32, numpy};
 use realfft::{RealFftPlanner, RealToComplex};
 
+use crate::mel::sparse_filter;
+
 const PREEMPHASIS: f32 = 0.97;
 const HAMMING_ALPHA: f64 = 0.54;
 const HAMMING_BETA: f64 = 0.46;
@@ -60,8 +62,8 @@ pub struct Shape {
 pub struct Fbank {
     shape: Shape,
     window: Vec<f32>,
-    /// `mels × bins`: each filter's weight of each FFT bin.
-    filters: Vec<f32>,
+    /// Each mel filter's 4-aligned nonzero `(start, weights)` span.
+    filters: Vec<(usize, Vec<f32>)>,
     fft: Arc<dyn RealToComplex<f32>>,
 }
 
@@ -94,6 +96,7 @@ impl Fbank {
         } = self.shape;
         let mut input = self.fft.make_input_vec();
         let mut spectrum = self.fft.make_output_vec();
+        let mut scratch = self.fft.make_scratch_vec();
         let mut power = vec![0.0; spectrum.len()];
         let mut out = Vec::with_capacity(self.frames(samples.len()) * mels);
         for start in (0..self.frames(samples.len())).map(|index| index * shift) {
@@ -105,13 +108,18 @@ impl Fbank {
                 *slot = (values[index] - mean - PREEMPHASIS * previous) * self.window[index];
             }
             self.fft
-                .process(&mut input, &mut spectrum)
+                .process_with_scratch(&mut input, &mut spectrum, &mut scratch)
                 .expect("buffer sizes come from the plan");
             for (power, bin) in power.iter_mut().zip(&spectrum) {
                 *power = bin.norm_sqr();
             }
-            for filter in self.filters.chunks_exact(power.len()) {
-                out.push(dot_f32(filter, &power).max(f32::EPSILON).ln());
+            for (start, filter) in &self.filters {
+                let energy = if filter.is_empty() {
+                    0.0
+                } else {
+                    dot_f32(filter, &power[*start..*start + filter.len()])
+                };
+                out.push(energy.max(f32::EPSILON).ln());
             }
         }
         out
@@ -145,25 +153,28 @@ pub fn stacked(energies: &[f32], mels: usize, stride: usize) -> Vec<f32> {
     out
 }
 
-/// The triangular filters, `mels × (padded / 2 + 1)`, the Nyquist bin's weight zero.
-fn filters(shape: &Shape, padded: usize) -> Vec<f32> {
+/// Per triangular filter, its 4-aligned nonzero `(start, weights)` span, the Nyquist bin zero.
+fn filters(shape: &Shape, padded: usize) -> Vec<(usize, Vec<f32>)> {
     let mel = |hz: f32| MEL_SCALE * (1.0 + hz / MEL_BREAK).ln();
     let nyquist = shape.sample_rate as f32 / 2.0;
     let (low, high) = (mel(shape.low_hz), mel(nyquist));
     let delta = (high - low) / (shape.mels + 1) as f32;
     let bin_width = shape.sample_rate as f32 / padded as f32;
     let bins = padded / 2 + 1;
-    let mut filters = vec![0.0; shape.mels * bins];
-    for (index, filter) in filters.chunks_exact_mut(bins).enumerate() {
-        let left = low + index as f32 * delta;
-        let center = low + (index + 1) as f32 * delta;
-        let right = low + (index + 2) as f32 * delta;
-        for (bin, weight) in filter[..bins - 1].iter_mut().enumerate() {
-            let at = mel(bin_width * bin as f32);
-            let up = (at - left) / (center - left);
-            let down = (right - at) / (right - center);
-            *weight = up.min(down).max(0.0);
-        }
-    }
-    filters
+    let mut row = vec![0.0; bins];
+    (0..shape.mels)
+        .map(|index| {
+            let left = low + index as f32 * delta;
+            let center = low + (index + 1) as f32 * delta;
+            let right = low + (index + 2) as f32 * delta;
+            row.fill(0.0);
+            for (bin, weight) in row[..bins - 1].iter_mut().enumerate() {
+                let at = mel(bin_width * bin as f32);
+                let up = (at - left) / (center - left);
+                let down = (right - at) / (right - center);
+                *weight = up.min(down).max(0.0);
+            }
+            sparse_filter(&row)
+        })
+        .collect()
 }

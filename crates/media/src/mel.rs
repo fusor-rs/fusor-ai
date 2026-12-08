@@ -48,8 +48,8 @@ pub struct MelSpectrogram {
     shape: Shape,
     fft: Arc<dyn RealToComplex<f32>>,
     window: Vec<f32>,
-    /// `mels × bins` row-major.
-    filters: Vec<f32>,
+    /// Each mel filter's 4-aligned nonzero `(start, weights)` span.
+    filters: Vec<(usize, Vec<f32>)>,
 }
 
 impl MelSpectrogram {
@@ -97,34 +97,55 @@ impl MelSpectrogram {
             for (value, complex) in values.iter_mut().zip(&spectrum) {
                 *value = bin(complex.norm_sqr());
             }
-            let filters = self.filters.chunks_exact(values.len());
-            for (mel, filter) in row.iter_mut().zip(filters) {
-                *mel = dot_f32(filter, &values);
+            for (mel, (start, filter)) in row.iter_mut().zip(&self.filters) {
+                *mel = if filter.is_empty() {
+                    0.0
+                } else {
+                    dot_f32(filter, &values[*start..*start + filter.len()])
+                };
             }
         }
         frames
     }
 }
 
-/// `mels × bins` row-major.
-fn slaney_filters(shape: &Shape) -> Vec<f32> {
+/// Per mel filter, its 4-aligned nonzero `(start, weights)` span (same lane alignment as the
+/// full filter in `dot_f32`).
+fn slaney_filters(shape: &Shape) -> Vec<(usize, Vec<f32>)> {
     let nyquist = f64::from(shape.sample_rate) / 2.0;
     let edges: Vec<f64> = linspace(hz_to_mel(0.0), hz_to_mel(nyquist), shape.mels + 2)
         .into_iter()
         .map(mel_to_hz)
         .collect();
     let frequencies = linspace(0.0, nyquist, shape.bins());
-    let mut filters = Vec::with_capacity(shape.mels * frequencies.len());
+    let mut filters = Vec::with_capacity(shape.mels);
     for edge in edges.windows(3) {
         let [low, centre, high] = [edge[0], edge[1], edge[2]];
         let area = 2.0 / (high - low);
-        filters.extend(frequencies.iter().map(|&frequency| {
-            let rising = (frequency - low) / (centre - low);
-            let falling = (high - frequency) / (high - centre);
-            (rising.min(falling).max(0.0) * area) as f32
-        }));
+        let full: Vec<f32> = frequencies
+            .iter()
+            .map(|&frequency| {
+                let rising = (frequency - low) / (centre - low);
+                let falling = (high - frequency) / (high - centre);
+                (rising.min(falling).max(0.0) * area) as f32
+            })
+            .collect();
+        filters.push(sparse_filter(&full));
     }
     filters
+}
+
+pub(crate) fn sparse_filter(filter: &[f32]) -> (usize, Vec<f32>) {
+    let Some(first) = filter.iter().position(|&weight| weight != 0.0) else {
+        return (0, Vec::new());
+    };
+    let last = filter
+        .iter()
+        .rposition(|&weight| weight != 0.0)
+        .expect("at least one nonzero weight");
+    let start = first / 4 * 4;
+    let end = (last + 1).next_multiple_of(4).min(filter.len());
+    (start, filter[start..end].to_vec())
 }
 
 fn hz_to_mel(hz: f64) -> f64 {

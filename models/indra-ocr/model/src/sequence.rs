@@ -7,9 +7,9 @@
 //! `p.se.fc2` and `p.project`.
 
 use bundle::{Load, Store};
-use kernels::Linear;
-use kernels::conv::{Depthwise2d, DepthwiseShape, Grid, project_rows};
+use kernels::conv::{Depthwise2d, DepthwiseShape, Grid, project_rows, project_rows_quads};
 use kernels::ops::{hard_swish, sigmoid};
+use kernels::{COLUMN_ALIGN, Linear, QUAD};
 use team::SharedBuf;
 
 use crate::Error;
@@ -88,37 +88,40 @@ impl Block {
             grid: sequences.grid,
             channels,
         };
-        let mixed = layers.depthwise(&self.depthwise, input, &buffers.depthwise, |_, _, value| {
-            value
-        });
+        let mixed = layers.depthwise_plain(&self.depthwise, input, &buffers.depthwise);
         let expanded = self.expand.matrix().rows;
-        project_rows(
+        project_rows_quads(
             ctx,
             &self.expand,
             (mixed.values.read(), rows),
             patches,
-            |row, channel, value| {
+            |row, first, values| {
+                let at = row * expanded + first;
+                let activated = values.map(hard_swish);
                 buffers
                     .expanded
-                    .set(row * expanded + channel, hard_swish(value));
+                    .part(at..at + QUAD)
+                    .copy_from_slice(&activated);
             },
         );
         ctx.barrier();
         self.squeeze(layers, sequences, buffers);
         let gated = buffers.expanded.read();
-        project_rows(
+        project_rows_quads(
             ctx,
             &self.project,
             (gated, rows),
             patches,
-            |row, channel, value| {
-                let at = row * channels + channel;
-                let kept = if sequences.valid(row) {
-                    x.get(at) + value
+            |row, first, values| {
+                let at = row * channels + first;
+                let dst = x.part(at..at + QUAD);
+                if sequences.valid(row) {
+                    for (slot, value) in dst.iter_mut().zip(values) {
+                        *slot += value;
+                    }
                 } else {
-                    0.0
-                };
-                x.set(at, kept);
+                    dst.fill(0.0);
+                }
             },
         );
         ctx.barrier();
@@ -130,14 +133,27 @@ impl Block {
         let expanded = self.expand.matrix().rows;
         let count = sequences.grid.images;
         let steps = sequences.grid.width;
-        for at in ctx.split(count * expanded, 1) {
-            let (sequence, channel) = (at / expanded, at % expanded);
+        let blocks = expanded.div_ceil(COLUMN_ALIGN);
+        let expanded_values = buffers.expanded.read();
+        for unit in ctx.split(count * blocks, 1) {
+            let (sequence, block) = (unit / blocks, unit % blocks);
+            let start = block * COLUMN_ALIGN;
+            let end = (start + COLUMN_ALIGN).min(expanded);
             let length = sequences.lengths[sequence];
-            let rows = sequence * steps..sequence * steps + length;
-            let sum: f32 = rows
-                .map(|row| buffers.expanded.get(row * expanded + channel))
-                .sum();
-            buffers.means.set(at, sum / length.max(1) as f32);
+            let sums = buffers
+                .means
+                .part(sequence * expanded + start..sequence * expanded + end);
+            sums.fill(0.0);
+            for row in sequence * steps..sequence * steps + length {
+                let slice = &expanded_values[row * expanded + start..row * expanded + end];
+                for (sum, &value) in sums.iter_mut().zip(slice) {
+                    *sum += value;
+                }
+            }
+            let denom = length.max(1) as f32;
+            for sum in sums.iter_mut() {
+                *sum /= denom;
+            }
         }
         ctx.barrier();
         let reduced = self.reduce.matrix().rows;

@@ -3,7 +3,8 @@
 
 use kernels::numpy::argmax;
 use media::image::{Pixels, Size};
-use media::opencv::{Border, resize_area, rotate, rotate_quarters};
+use media::opencv::{Border, resize_area, rotate, rotate_quarters, rotated_row_sums};
+use team::{SharedBuf, Team};
 
 use crate::layout::rounded;
 use crate::orient::SIDE;
@@ -70,16 +71,45 @@ fn ink_thumbnail(page: &Pixels, side: f64) -> Pixels {
 /// How sharply the horizontal ink profile changes row to row with the ink turned `degrees`:
 /// highest when the text rows are level.
 fn row_sharpness(ink: &Pixels, degrees: f64) -> f64 {
-    let turned = rotate(ink, degrees, Border::Constant(0));
-    let profile: Vec<i64> = turned
-        .values
-        .chunks_exact(ink.size.width)
-        .map(|row| row.iter().map(|&level| i64::from(level)).sum())
-        .collect();
+    let profile = rotated_row_sums(ink, degrees);
     profile
         .windows(2)
         .map(|pair| ((pair[1] - pair[0]) as f64).powi(2))
         .sum()
+}
+
+/// Evaluates `row_sharpness` for every angle in `angles` across `team`.
+fn score_angles(team: &Team, ink: &Pixels, angles: &[f64]) -> Vec<f64> {
+    let scores: SharedBuf<f64> = SharedBuf::new(angles.len());
+    team.run(|ctx| {
+        for index in ctx.split(angles.len(), 1) {
+            scores.set(index, row_sharpness(ink, angles[index]));
+        }
+    });
+    scores.read().to_vec()
+}
+
+/// Deduplicates `angles` against `seen`, scores the unseen ones on `team`, and returns every
+/// angle's score in `angles`'s order.
+fn score_unique(team: &Team, ink: &Pixels, angles: &[f64], seen: &mut Vec<(f64, f64)>) -> Vec<f64> {
+    let mut fresh = Vec::new();
+    for &angle in angles {
+        let known = seen.iter().any(|&(scored, _)| scored == angle) || fresh.contains(&angle);
+        if !known {
+            fresh.push(angle);
+        }
+    }
+    let fresh_scores = score_angles(team, ink, &fresh);
+    seen.extend(fresh.into_iter().zip(fresh_scores));
+    angles
+        .iter()
+        .map(|&angle| {
+            seen.iter()
+                .find(|&&(scored, _)| scored == angle)
+                .expect("every angle was scored")
+                .1
+        })
+        .collect()
 }
 
 /// `np.arange(start, stop, step)`: `start + i · delta`, `delta` the rounded `start + step −
@@ -96,6 +126,11 @@ fn arange(start: f64, stop: f64, step: f64) -> Vec<f64> {
 /// ink profile changes most sharply, searched over `±SKEW_MAX` on a coarse thumbnail, then
 /// refined around the two best angles and 0 on a finer one.
 pub fn skew(page: &Pixels) -> f64 {
+    skew_on(&Team::global(), page)
+}
+
+/// `skew` parallelized over `team`.
+pub fn skew_on(team: &Team, page: &Pixels) -> f64 {
     let fine = ink_thumbnail(page, SKEW_SIDE);
     let ink: u64 = fine.values.iter().map(|&level| u64::from(level)).sum();
     if (ink as f64 / fine.values.len() as f64) < BLANK * f64::from(MAX_LEVEL) {
@@ -103,10 +138,7 @@ pub fn skew(page: &Pixels) -> f64 {
     }
     let coarse = ink_thumbnail(page, COARSE_SIDE);
     let grid = arange(-SKEW_MAX, SKEW_MAX + RANGE_SLACK, COARSE_STEP);
-    let scores: Vec<f64> = grid
-        .iter()
-        .map(|&angle| row_sharpness(&coarse, angle))
-        .collect();
+    let scores = score_angles(team, &coarse, &grid);
     let mut ranked: Vec<usize> = (0..grid.len()).collect();
     ranked.sort_by(|&left, &right| scores[left].total_cmp(&scores[right]));
     let mut starts = vec![0.0];
@@ -125,29 +157,15 @@ pub fn skew(page: &Pixels) -> f64 {
             )
         })
         .collect();
-    let mut seen: Vec<(f64, f64)> = Vec::new();
-    let mut near_scores = Vec::with_capacity(near.len());
-    for &angle in &near {
-        let score = match seen.iter().find(|&&(scored, _)| scored == angle) {
-            Some(&(_, score)) => score,
-            None => {
-                let score = row_sharpness(&fine, angle);
-                seen.push((angle, score));
-                score
-            }
-        };
-        near_scores.push(score);
-    }
+    let mut seen = Vec::new();
+    let near_scores = score_unique(team, &fine, &near, &mut seen);
     let refined = near[argmax(&near_scores)];
     let last = arange(
         refined - FINE_REACH,
         refined + FINE_REACH + RANGE_SLACK,
         FINE_STEP,
     );
-    let last_scores: Vec<f64> = last
-        .iter()
-        .map(|&angle| row_sharpness(&fine, angle))
-        .collect();
+    let last_scores = score_unique(team, &fine, &last, &mut seen);
     last[argmax(&last_scores)]
 }
 
@@ -168,6 +186,17 @@ pub fn orientation_input(page: &Pixels) -> Vec<f32> {
 /// counter-clockwise, its columns become lines) and straightened by `degrees` (measured again
 /// after a quarter turn, on the preview turned alike): the page and the degrees undone.
 pub fn upright(page: &Pixels, preview: &Pixels, turn: usize, degrees: f64) -> (Pixels, f64) {
+    upright_on(&Team::global(), page, preview, turn, degrees)
+}
+
+/// `upright` with skew re-estimation parallelized over `team`.
+pub fn upright_on(
+    team: &Team,
+    page: &Pixels,
+    preview: &Pixels,
+    turn: usize,
+    degrees: f64,
+) -> (Pixels, f64) {
     let quarters = if turn == VERTICAL {
         1
     } else {
@@ -175,7 +204,7 @@ pub fn upright(page: &Pixels, preview: &Pixels, turn: usize, degrees: f64) -> (P
     };
     let turned = rotate_quarters(page, quarters);
     let degrees = if quarters % 2 == 1 {
-        skew(&rotate_quarters(preview, quarters))
+        skew_on(team, &rotate_quarters(preview, quarters))
     } else {
         degrees
     };

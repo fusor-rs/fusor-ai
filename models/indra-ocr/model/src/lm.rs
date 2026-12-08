@@ -8,8 +8,6 @@
 //! in its top bits, so that one sorted table holds every length. The compiler builds the
 //! `Tables` from the checkpoint's `.npz` files; the bundle stores their bytes.
 
-use std::collections::HashMap;
-
 use crate::Error;
 
 /// Readings kept per step.
@@ -161,21 +159,29 @@ impl Ngram {
             let tag = (level as u64) << TAG_SHIFT;
             ((key >> bits) & ((1 << (bits * level as u32)) - 1), tag)
         };
-        let backoff = |level: usize| {
-            let (history, tag) = history(level);
-            self.backoffs.find(history | tag)
-        };
-        let longest = (1..self.order)
-            .take_while(|&level| backoff(level).is_some())
-            .count();
+        let mut cached = [0.0f64; 8];
+        let mut longest = 0;
+        for level in 1..self.order {
+            let (hist, tag) = history(level);
+            let Some(value) = self.backoffs.find(hist | tag) else {
+                break;
+            };
+            if level < cached.len() {
+                cached[level] = value;
+            }
+            longest = level;
+        }
         let mut weight = 0.0;
         for level in (0..=longest).rev() {
-            let (history, tag) = history(level);
-            if let Some(value) = self.probabilities.find((history << bits) | token | tag) {
+            let (hist, tag) = history(level);
+            if let Some(value) = self.probabilities.find((hist << bits) | token | tag) {
                 return weight + value;
             }
-            // An unseen history adds no weight.
-            weight += backoff(level).unwrap_or(0.0);
+            if level > 0 && level < cached.len() {
+                weight += cached[level];
+            } else if let Some(value) = self.backoffs.find(hist | tag) {
+                weight += value;
+            }
         }
         weight - (self.vocabulary as f64).ln()
     }
@@ -259,20 +265,35 @@ impl Reading {
 #[derive(Default)]
 struct Readings {
     entries: Vec<(Vec<u32>, Reading)>,
-    index: HashMap<Vec<u32>, usize>,
 }
 
 impl Readings {
+    fn find(&self, prefix: &[u32]) -> Option<usize> {
+        self.entries
+            .iter()
+            .position(|(existing, _)| existing.as_slice() == prefix)
+    }
+
+    fn find_extended(&self, prefix: &[u32], last: u32) -> Option<usize> {
+        let len = prefix.len() + 1;
+        self.entries.iter().position(|(existing, _)| {
+            existing.len() == len && existing[len - 1] == last && existing[..len - 1] == *prefix
+        })
+    }
+
+    fn merge(&mut self, at: usize, blank: f64, token: f64) {
+        let entry = &mut self.entries[at].1;
+        entry.blank = add_logs(entry.blank, blank);
+        entry.token = add_logs(entry.token, token);
+    }
+
     /// Adds `reading` under `prefix`, or merges its probabilities into the one there (whose
     /// score, steps and history stay).
     fn add(&mut self, prefix: Vec<u32>, reading: Reading) {
-        if let Some(&at) = self.index.get(&prefix) {
-            let entry = &mut self.entries[at].1;
-            entry.blank = add_logs(entry.blank, reading.blank);
-            entry.token = add_logs(entry.token, reading.token);
+        if let Some(at) = self.find(&prefix) {
+            self.merge(at, reading.blank, reading.token);
             return;
         }
-        self.index.insert(prefix.clone(), self.entries.len());
         self.entries.push((prefix, reading));
     }
 
@@ -349,22 +370,29 @@ fn candidates(steps: &Steps, step: usize) -> Vec<(u32, f64)> {
 /// Every reading carried through the step unchanged: by the blank, and by a repeat of its last
 /// token that collapses into it.
 fn carry(beams: &[(Vec<u32>, Reading)], blank: f64, candidates: &[(u32, f64)]) -> Readings {
-    let mut next = Readings::default();
+    let mut next = Readings {
+        entries: Vec::with_capacity(beams.len() * 2),
+    };
     for (prefix, reading) in beams {
         let carried = Reading {
             blank: reading.total() + blank,
             token: f64::NEG_INFINITY,
             ..reading.clone()
         };
-        next.add(prefix.clone(), carried);
+        let at = match next.find(prefix) {
+            Some(at) => {
+                next.merge(at, carried.blank, carried.token);
+                at
+            }
+            None => {
+                let at = next.entries.len();
+                next.entries.push((prefix.clone(), carried));
+                at
+            }
+        };
         for &(class, value) in candidates {
             if prefix.last() == Some(&class) {
-                let repeated = Reading {
-                    blank: f64::NEG_INFINITY,
-                    token: reading.token + value,
-                    ..reading.clone()
-                };
-                next.add(prefix.clone(), repeated);
+                next.merge(at, f64::NEG_INFINITY, reading.token + value);
             }
         }
     }
@@ -400,18 +428,12 @@ fn extend(
             if token == f64::NEG_INFINITY {
                 continue;
             }
-            let mut longer = prefix.clone();
-            longer.push(class);
-            if next.index.contains_key(&longer) {
-                next.add(
-                    longer,
-                    Reading {
-                        blank: f64::NEG_INFINITY,
-                        token,
-                        ..reading.clone()
-                    },
-                );
+            if let Some(at) = next.find_extended(prefix, class) {
+                next.merge(at, f64::NEG_INFINITY, token);
             } else if token + reading.score + reach >= floor - SLACK {
+                let mut longer = Vec::with_capacity(prefix.len() + 1);
+                longer.extend_from_slice(prefix);
+                longer.push(class);
                 extensions.push(Extension {
                     prefix: longer,
                     class,

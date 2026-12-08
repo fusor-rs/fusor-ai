@@ -70,7 +70,7 @@ impl LanguageModel {
 }
 ```
 
-`Transformer::load` reads the stack's tensors under the `llm` prefix and checks each against the shape. `forward` runs inside one `Team::run`: every thread takes its share of each layer's heads and columns, with barriers between the phases that depend on each other. The matrix products quantize activations to int8 on the fly and use the target's dot-product instruction: relaxed SIMD or SIMD128 in WebAssembly, `sdot` on Apple silicon, scalar code elsewhere. The same file builds natively, for single-threaded WebAssembly, and for WebAssembly workers that share memory.
+`Transformer::load` reads the stack's tensors under the `llm` prefix and checks each against the shape. `forward` runs inside one `Team::run`: every thread takes its share of each layer's heads and columns, with barriers between the phases that depend on each other. The matrix products quantize activations to int8 on the fly and use the target's dot-product instruction: relaxed SIMD or SIMD128 in WebAssembly, SME2 (`smopa`/`fmopa`) or NEON `sdot` on Apple silicon, scalar code elsewhere. The same file builds natively, for single-threaded WebAssembly, and for WebAssembly workers that share memory.
 
 ## Get started
 

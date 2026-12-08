@@ -118,9 +118,22 @@ impl Snake {
         })
     }
 
-    fn apply(&self, channel: usize, value: f32) -> f32 {
-        let wave = (value * self.frequency[channel]).sin();
-        value + self.inverse[channel] * wave * wave
+    fn apply_span(&self, start_channel: usize, values: &mut [f32]) {
+        let channels = self.frequency.len();
+        let first = (channels - start_channel).min(values.len());
+        let (head, tail) = values.split_at_mut(first);
+        self.apply_from(start_channel, head);
+        for chunk in tail.chunks_mut(channels) {
+            self.apply_from(0, chunk);
+        }
+    }
+
+    fn apply_from(&self, offset: usize, values: &mut [f32]) {
+        let params = self.frequency[offset..].iter().zip(&self.inverse[offset..]);
+        for (value, (&frequency, &inverse)) in values.iter_mut().zip(params) {
+            let wave = (*value * frequency).sin();
+            *value += inverse * wave * wave;
+        }
     }
 }
 
@@ -306,10 +319,8 @@ fn finish(pass: &Pass, span: Range<usize>) {
     match activation {
         Activation::Raw => {}
         Activation::Snake(index) => {
-            let outputs = pass.product.conv.outputs;
-            for (at, value) in span.zip(values.iter_mut()) {
-                *value = pass.snakes[index].apply(at % outputs, *value);
-            }
+            let offset = span.start % pass.product.conv.outputs;
+            pass.snakes[index].apply_span(offset, values);
         }
         Activation::Clamp => values
             .iter_mut()

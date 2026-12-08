@@ -1,7 +1,7 @@
 //! A layer's weights, loaded as its spec names and builds them.
 
 use bundle::{Scope, Store};
-use kernels::ops::{gelu_erf, gelu_tanh_sweep, quick_gelu, rms_norm, silu_sweep};
+use kernels::ops::{gelu_erf_sweep, gelu_tanh_sweep, quick_gelu_sweep, rms_norm, silu_sweep};
 use kernels::{Linear, Vector};
 
 use super::{FeedForwardSpec, HeadNorm, Heads, LayerSpec, Widths};
@@ -57,8 +57,8 @@ impl Activation {
         match self {
             Activation::Silu => silu_sweep(values),
             Activation::GeluTanh => gelu_tanh_sweep(values),
-            Activation::GeluErf => values.iter_mut().for_each(|x| *x = gelu_erf(*x)),
-            Activation::QuickGelu => values.iter_mut().for_each(|x| *x = quick_gelu(*x)),
+            Activation::GeluErf => gelu_erf_sweep(values),
+            Activation::QuickGelu => quick_gelu_sweep(values),
         }
     }
 }

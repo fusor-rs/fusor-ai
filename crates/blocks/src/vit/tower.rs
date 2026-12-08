@@ -6,7 +6,7 @@
 //! the encoder's (`vit`) and, where it ends with one, `p.norm`.
 
 use bundle::{Load, Scope, Store};
-use kernels::{COLUMN_ALIGN, Linear, QuantizedRows, Table};
+use kernels::{COLUMN_ALIGN, Linear, QUAD, QuantizedRows, Table};
 use media::image::{Size, resize_bicubic, resize_bilinear, resize_bilinear_corners};
 use team::{Ctx, PerThread};
 
@@ -121,10 +121,14 @@ impl Tower {
         let input = buffers.quant.get(ctx).input(&self.patch.matrix(), patches);
         let cols = ctx.split(width, COLUMN_ALIGN);
         let hidden = &buffers.encoder.hidden;
-        self.patch.project(&input, cols, |row, col, value| {
-            let at = row * width + col;
-            hidden.set(at, value + positions[at]);
-        });
+        self.patch
+            .project_quads(&input, cols, |row, first, values| {
+                let at = row * width + first;
+                let dst = hidden.part(at..at + QUAD);
+                for ((slot, value), &position) in dst.iter_mut().zip(values).zip(&positions[at..]) {
+                    *slot = value + position;
+                }
+            });
     }
 
     /// The encoder over `encoder.hidden`, then the final norm of this thread's rows, in place.

@@ -5,7 +5,9 @@
 //! disjoint channels of every pixel) of its own buffer and read only buffers of earlier phases;
 //! a barrier ends it.
 
+use kernels::QUAD;
 use kernels::conv::{Conv2d, Depthwise2d, Grid, Patches};
+use kernels::ops::{hard_swish, hard_swish_sweep};
 use team::{Ctx, PerThread, SharedBuf};
 
 /// A view of activations: `channels` values per pixel of `grid`.
@@ -74,6 +76,114 @@ impl Layers<'_> {
                 pixel * output.channels + channel,
                 finish(pixel, channel, value),
             );
+        });
+        self.ctx.barrier();
+        output
+    }
+
+    /// `into` = `hard_swish` of the quad-aligned convolution of `input`.
+    pub(crate) fn conv_hard_swish<'out>(
+        &self,
+        conv: &Conv2d,
+        input: Plane,
+        into: &'out SharedBuf,
+    ) -> Plane<'out> {
+        self.conv_quads(conv, input, into, |_, _, values| values.map(hard_swish))
+    }
+
+    /// `into` = the quad-aligned convolution of `input` plus `residual`.
+    pub(crate) fn conv_add<'out>(
+        &self,
+        conv: &Conv2d,
+        input: Plane,
+        residual: Plane,
+        into: &'out SharedBuf,
+    ) -> Plane<'out> {
+        let base = residual.values.read();
+        self.conv_quads(conv, input, into, |pixel, first, mut values| {
+            let at = pixel * residual.channels + first;
+            for (value, &added) in values.iter_mut().zip(&base[at..]) {
+                *value += added;
+            }
+            values
+        })
+    }
+
+    /// `into` = the quad-aligned convolution of `input` without post-op.
+    pub(crate) fn conv_plain<'out>(
+        &self,
+        conv: &Conv2d,
+        input: Plane,
+        into: &'out SharedBuf,
+    ) -> Plane<'out> {
+        self.conv_quads(conv, input, into, |_, _, values| values)
+    }
+
+    fn conv_quads<'out>(
+        &self,
+        conv: &Conv2d,
+        input: Plane,
+        into: &'out SharedBuf,
+        finish: impl Fn(usize, usize, [f32; QUAD]) -> [f32; QUAD],
+    ) -> Plane<'out> {
+        let output = Plane {
+            values: into,
+            grid: conv.output_grid(input.grid),
+            channels: conv.outputs(),
+        };
+        let source = (input.values.read(), input.grid);
+        let patches = self.patches.get(self.ctx);
+        conv.forward_quads(self.ctx, source, patches, |pixel, first, values| {
+            let at = pixel * output.channels + first;
+            let mapped = finish(pixel, first, values);
+            into.part(at..at + QUAD).copy_from_slice(&mapped);
+        });
+        self.ctx.barrier();
+        output
+    }
+
+    /// `into` = `hard_swish` of the depthwise convolution of `input`.
+    pub(crate) fn depthwise_hard_swish<'out>(
+        &self,
+        depthwise: &Depthwise2d,
+        input: Plane,
+        into: &'out SharedBuf,
+    ) -> Plane<'out> {
+        let channels = depthwise.channels();
+        let output = Plane {
+            values: into,
+            grid: depthwise.output_grid(input.grid),
+            channels,
+        };
+        let source = (input.values.read(), input.grid);
+        let scratch = self.scratch.get(self.ctx);
+        depthwise.forward(self.ctx, source, scratch, |pixel, values| {
+            let row = into.part(pixel * channels..(pixel + 1) * channels);
+            row.copy_from_slice(values);
+            hard_swish_sweep(row);
+        });
+        self.ctx.barrier();
+        output
+    }
+
+    /// `into` = the depthwise convolution of `input` without post-op.
+    pub(crate) fn depthwise_plain<'out>(
+        &self,
+        depthwise: &Depthwise2d,
+        input: Plane,
+        into: &'out SharedBuf,
+    ) -> Plane<'out> {
+        let channels = depthwise.channels();
+        let output = Plane {
+            values: into,
+            grid: depthwise.output_grid(input.grid),
+            channels,
+        };
+        let source = (input.values.read(), input.grid);
+        let scratch = self.scratch.get(self.ctx);
+        depthwise.forward(self.ctx, source, scratch, |pixel, values| {
+            into.part(pixel * channels..(pixel + 1) * channels)
+                .copy_from_slice(values);
         });
         self.ctx.barrier();
         output

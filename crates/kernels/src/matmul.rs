@@ -17,9 +17,9 @@ use std::hint::black_box;
 use std::mem::MaybeUninit;
 use std::ops::Range;
 
-use crate::arch::{Active, Backend, CHUNKS, DOTS, activation_scale, dot_f32_each_with};
+use crate::arch::{Active, Backend, CHUNKS, DOTS, activation_scale};
 use crate::quant::{
-    BLOCK, CHUNK_INPUTS, QUAD, QuantFormat, TERNARY_GROUP, WORD, pack_lane, q7_code, q7_scale,
+    BLOCK, CHUNK_INPUTS, QUAD, QuantFormat, TERNARY_GROUP, WORD, pack_q7_lane, q7_scale,
 };
 use crate::tensor::{Matrix, MatrixStorage};
 
@@ -83,9 +83,8 @@ impl QuantizedMatrix {
         let mut levels = [0; BLOCK];
         Active::quantize_block(values, scale, &mut levels);
         self.scales[index * QUAD + lane] = scale;
-        let codes = levels.map(q7_code);
         let at = index * quad_bytes;
-        pack_lane(format, lane, &codes, &mut self.quants[at..at + quad_bytes]);
+        pack_q7_lane(lane, &levels, &mut self.quants[at..at + quad_bytes]);
     }
 
     pub fn matrix(&self) -> Matrix<'_> {
@@ -160,7 +159,7 @@ impl QuantizedRows {
     }
 
     /// `slabs`, each whole groups of `format`, end to end in int8.
-    pub(crate) fn quantize<'slab>(
+    pub fn quantize<'slab>(
         &mut self,
         format: QuantFormat,
         slabs: impl Iterator<Item = &'slab [f32]> + Clone,
@@ -187,7 +186,7 @@ impl QuantizedRows {
 
     /// Rows `taps` of `rows`, each `width` values (whole groups), end to end; `None` is a row
     /// of zeros as `quantize` writes one.
-    pub(crate) fn gather(
+    pub fn gather(
         &mut self,
         rows: &Quantized,
         width: usize,
@@ -237,22 +236,110 @@ pub fn quantize_rows(
     scales: &mut [f32],
     corrections: &mut [i32],
 ) {
-    let group = format.group();
-    let outputs = quants.chunks_exact_mut(group);
+    let neg_zero_point = -format.zero_point();
+    match format {
+        QuantFormat::Q7b32 | QuantFormat::Q4b32 => {
+            quantize_groups::<BLOCK>(x, neg_zero_point, quants, scales, corrections);
+        }
+        QuantFormat::T2b128 => {
+            quantize_groups::<TERNARY_GROUP>(x, neg_zero_point, quants, scales, corrections);
+        }
+    }
+}
+
+#[inline(never)]
+fn quantize_groups<const GROUP: usize>(
+    x: &[f32],
+    neg_zero_point: i32,
+    quants: &mut [i8],
+    scales: &mut [f32],
+    corrections: &mut [i32],
+) {
+    if GROUP == BLOCK {
+        quantize_blocks_32(x, neg_zero_point, quants, scales, corrections);
+        return;
+    }
+    let outputs = quants.as_chunks_mut::<GROUP>().0.iter_mut();
     let slots = outputs.zip(scales).zip(corrections);
-    for (values, ((output, scale), correction)) in x.chunks_exact(group).zip(slots) {
+    for (values, ((output, scale), correction)) in x.as_chunks::<GROUP>().0.iter().zip(slots) {
         let blocks = values.as_chunks::<BLOCK>().0;
         let largest = blocks
             .iter()
             .map(|block| Active::absmax(block))
             .fold(0.0, f32::max);
-        *scale = activation_scale(largest);
+        let block_scale = activation_scale(largest);
+        *scale = block_scale;
         let outputs = output.as_chunks_mut::<BLOCK>().0;
-        let sums = blocks
-            .iter()
-            .zip(outputs)
-            .map(|(block, out)| Active::quantize_block(block, *scale, out));
-        *correction = -format.zero_point() * sums.sum::<i32>();
+        let sum: i32 = if block_scale >= f32::MIN_POSITIVE {
+            let inv = if largest == 0.0 { 1.0 } else { 127.0 / largest };
+            blocks
+                .iter()
+                .zip(outputs)
+                .map(|(block, out)| Active::quantize_block_inv(block, inv, out))
+                .sum()
+        } else {
+            blocks
+                .iter()
+                .zip(outputs)
+                .map(|(block, out)| Active::quantize_block(block, block_scale, out))
+                .sum()
+        };
+        *correction = neg_zero_point * sum;
+    }
+}
+
+/// Processes two 32-element blocks at a time so both `127 / absmax` divisions overlap in the
+/// pipelined FP divider instead of stalling every block on a 10-cycle scalar division.
+fn quantize_blocks_32(
+    x: &[f32],
+    neg_zero_point: i32,
+    quants: &mut [i8],
+    scales: &mut [f32],
+    corrections: &mut [i32],
+) {
+    let blocks = x.len() / BLOCK;
+    let pairs = blocks / 2;
+    for pair in 0..pairs {
+        let idx0 = pair * 2;
+        let idx1 = idx0 + 1;
+        let (x0, x1) = (
+            &x[idx0 * BLOCK..(idx0 + 1) * BLOCK],
+            &x[idx1 * BLOCK..(idx1 + 1) * BLOCK],
+        );
+        let (m0, m1) = (Active::absmax(x0), Active::absmax(x1));
+        let (s0, s1) = (activation_scale(m0), activation_scale(m1));
+        scales[idx0] = s0;
+        scales[idx1] = s1;
+        let (q0, q1) = quants[idx0 * BLOCK..(idx1 + 1) * BLOCK].split_at_mut(BLOCK);
+        let sum0 = if s0 >= f32::MIN_POSITIVE {
+            let inv0 = if m0 == 0.0 { 1.0 } else { 127.0 / m0 };
+            Active::quantize_block_inv(x0, inv0, q0)
+        } else {
+            Active::quantize_block(x0, s0, q0)
+        };
+        let sum1 = if s1 >= f32::MIN_POSITIVE {
+            let inv1 = if m1 == 0.0 { 1.0 } else { 127.0 / m1 };
+            Active::quantize_block_inv(x1, inv1, q1)
+        } else {
+            Active::quantize_block(x1, s1, q1)
+        };
+        corrections[idx0] = neg_zero_point * sum0;
+        corrections[idx1] = neg_zero_point * sum1;
+    }
+    if blocks % 2 == 1 {
+        let last = blocks - 1;
+        let block = &x[last * BLOCK..(last + 1) * BLOCK];
+        let largest = Active::absmax(block);
+        let scale = activation_scale(largest);
+        scales[last] = scale;
+        let out = &mut quants[last * BLOCK..(last + 1) * BLOCK];
+        let sum = if scale >= f32::MIN_POSITIVE {
+            let inv = if largest == 0.0 { 1.0 } else { 127.0 / largest };
+            Active::quantize_block_inv(block, inv, out)
+        } else {
+            Active::quantize_block(block, scale, out)
+        };
+        corrections[last] = neg_zero_point * sum;
     }
 }
 
@@ -321,54 +408,40 @@ struct F32Weights<'tensor> {
     cols: usize,
 }
 
-/// Dot products of the f32 product in flight: a dot is one chain of additions, and four chains
-/// leave the adder idle between their turns where eight keep it busy.
-const F32_DOTS: usize = 8;
+/// Activation rows per register-blocked f32 tile (`F32_TILE × QUAD = 16` accumulators).
+const F32_TILE: usize = DOTS;
 
 /// Values of a block of rows of the f32 product: 64 KB, what a core's first-level cache holds
-/// beside a row of weights.
+/// beside a quad of weight rows.
 const F32_BLOCK: usize = 16 << 10;
 
-/// A block of rows at a time: its activations stay in the first-level cache while every column
-/// passes over them, where a column at a time across all the rows streams them from memory
-/// again for each. A block is the whole groups of `F32_DOTS` rows that fit it. Rows of which
-/// not one group fits go `DOTS` at a time, `ROWS_PER_CALL` to a block: eight of them and a row
-/// of weights are past the cache, where four and the weights are within it.
+/// A block of rows at a time so its activations stay in L1 while every column passes over them.
 fn f32_matmul<B: Backend>(
     weights: &F32Weights,
     x: &[f32],
     cols: Range<usize>,
-    store: impl FnMut(usize, usize, [f32; QUAD]),
-) {
-    let fitting = F32_BLOCK / weights.cols / F32_DOTS * F32_DOTS;
-    if fitting == 0 {
-        f32_blocks::<B, DOTS>(weights, (x, ROWS_PER_CALL), cols, store);
-    } else {
-        f32_blocks::<B, F32_DOTS>(weights, (x, fitting.min(ROWS_PER_CALL)), cols, store);
-    }
-}
-
-/// `f32_matmul` of `x`, `block_rows` rows at a time, `WIDE` dot products in flight.
-fn f32_blocks<B: Backend, const WIDE: usize>(
-    weights: &F32Weights,
-    (x, block_rows): (&[f32], usize),
-    cols: Range<usize>,
     mut store: impl FnMut(usize, usize, [f32; QUAD]),
 ) {
-    for (index, block) in x.chunks(block_rows * weights.cols).enumerate() {
-        let start = index * block_rows;
-        f32_block::<B, WIDE>(weights, block, cols.clone(), |row, col, values| {
+    #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
+    if B::SME && weights.cols > 0 && crate::arch::sme::available() {
+        crate::arch::sme::f32_matmul((weights.values, weights.cols), x, cols, store);
+        return;
+    }
+    let fitting = (F32_BLOCK / weights.cols / F32_TILE * F32_TILE).clamp(F32_TILE, ROWS_PER_CALL);
+    for (index, block) in x.chunks(fitting * weights.cols).enumerate() {
+        let start = index * fitting;
+        f32_block::<B>(weights, block, cols.clone(), |row, col, values| {
             store(start + row, col, values);
         });
     }
 }
 
-/// `f32_matmul` of `x`, at most `ROWS_PER_CALL` rows.
+/// `f32_matmul` of `x`, at most `ROWS_PER_CALL` rows, `F32_TILE × QUAD` register-blocked.
 ///
 /// Never inlined, as `quant_tiles`: the dots are inlined into it, and a product is entered once
 /// per image.
 #[inline(never)]
-fn f32_block<B: Backend, const WIDE: usize>(
+fn f32_block<B: Backend>(
     weights: &F32Weights,
     x: &[f32],
     cols: Range<usize>,
@@ -377,19 +450,24 @@ fn f32_block<B: Backend, const WIDE: usize>(
     let width = weights.cols;
     let (outputs, rows) = (weights.values.len() / width, x.len() / width);
     let activation = |row: usize| &x[row * width..(row + 1) * width];
-    let mut strip = [[0.0; QUAD]; ROWS_PER_CALL];
     for first in cols.step_by(QUAD) {
-        for (lane, col) in (first..first + QUAD).enumerate() {
-            if col >= outputs {
-                break;
+        let valid = outputs.saturating_sub(first).min(QUAD);
+        let weight_rows: [&[f32]; QUAD] = std::array::from_fn(|lane| {
+            let col = (first + lane).min(outputs - 1);
+            &weights.values[col * width..(col + 1) * width]
+        });
+        let full = rows / F32_TILE * F32_TILE;
+        for start in (0..full).step_by(F32_TILE) {
+            let acts: [&[f32]; F32_TILE] = std::array::from_fn(|offset| activation(start + offset));
+            for (offset, mut values) in B::dot_f32_tile(weight_rows, acts).into_iter().enumerate() {
+                values[valid..].fill(0.0);
+                store(start + offset, first, values);
             }
-            let weight_row = &weights.values[col * width..(col + 1) * width];
-            dot_f32_each_with::<B, WIDE>(weight_row, rows, activation, |row, value| {
-                strip[row][lane] = value;
-            });
         }
-        for (row, values) in strip[..rows].iter().enumerate() {
-            store(row, first, *values);
+        for row in full..rows {
+            let [mut values] = B::dot_f32_tile(weight_rows, [activation(row)]);
+            values[valid..].fill(0.0);
+            store(row, first, values);
         }
     }
 }
@@ -405,6 +483,9 @@ struct QuantWeights<'tensor> {
 /// budget, so the first product of an image runs its first rows in baseline code and the
 /// rest optimized, rather than all of its thousands of rows.
 pub const ROWS_PER_CALL: usize = 64;
+/// Output columns per call of `quant_single` for single-row decode: wide vocabulary heads
+/// otherwise run their entire first call in V8's baseline compiler.
+const COLS_PER_CALL: usize = 64;
 
 fn quant_matmul<B: Backend>(
     weights: &QuantWeights,
@@ -413,6 +494,24 @@ fn quant_matmul<B: Backend>(
     cols: Range<usize>,
     mut store: impl FnMut(usize, usize, [f32; QUAD]),
 ) {
+    #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
+    if B::SME
+        && rows >= crate::arch::sme::quant_min_rows(weights.format)
+        && crate::arch::sme::available()
+    {
+        let matrix = crate::arch::sme::QuantMatrix {
+            format: weights.format,
+            quants: weights.quants,
+            scales: weights.scales,
+            width: weights.cols,
+        };
+        crate::arch::sme::quant_matmul(&matrix, x, rows, cols, store);
+        return;
+    }
+    if rows == 1 {
+        dispatch_single::<B>(weights, x, cols, store);
+        return;
+    }
     for first in (0..rows).step_by(ROWS_PER_CALL) {
         let rows = first..(first + ROWS_PER_CALL).min(rows);
         match weights.format {
@@ -423,17 +522,88 @@ fn quant_matmul<B: Backend>(
     }
 }
 
+/// Widest single decode row broadcast once across all output quads (`16 KB` on wasm/NEON).
+const SINGLE_BROADCAST_COLS: usize = 4096;
+const SINGLE_CHUNKS: usize = SINGLE_BROADCAST_COLS / CHUNK_INPUTS;
+
+/// Quads per `quant_single` call (`64 / 4 = 16` quads = `256` bytes on the stack).
+const SINGLE_CALL_QUADS: usize = COLS_PER_CALL / QUAD;
+
+fn dispatch_single<B: Backend>(
+    weights: &QuantWeights,
+    x: &Quantized,
+    cols: Range<usize>,
+    mut store: impl FnMut(usize, usize, [f32; QUAD]),
+) {
+    let mut broadcast = [const { MaybeUninit::<B::Chunk>::uninit() }; SINGLE_CHUNKS];
+    let use_broadcast = weights.cols <= SINGLE_BROADCAST_COLS;
+    let row_ptr: *const u8 = if use_broadcast {
+        broadcast_chunks::<B>(&x.quants[..weights.cols], &mut broadcast);
+        broadcast.as_ptr().cast()
+    } else {
+        x.quants.as_ptr().cast()
+    };
+    let mut out = [[0.0f32; QUAD]; SINGLE_CALL_QUADS];
+    for first in (cols.start..cols.end).step_by(COLS_PER_CALL) {
+        let slice = first..(first + COLS_PER_CALL).min(cols.end);
+        let count = (slice.end - slice.start) / QUAD;
+        let dst = &mut out[..count];
+        if use_broadcast {
+            match weights.format {
+                QuantFormat::Q7b32 => {
+                    quant_single::<Broadcast, Q7, B>(weights, x, row_ptr, slice.clone(), dst);
+                }
+                QuantFormat::Q4b32 => {
+                    quant_single::<Broadcast, Q4, B>(weights, x, row_ptr, slice.clone(), dst);
+                }
+                QuantFormat::T2b128 => {
+                    quant_single::<Broadcast, T2, B>(weights, x, row_ptr, slice.clone(), dst);
+                }
+            }
+        } else {
+            match weights.format {
+                QuantFormat::Q7b32 => {
+                    quant_single::<Compact, Q7, B>(weights, x, row_ptr, slice.clone(), dst);
+                }
+                QuantFormat::Q4b32 => {
+                    quant_single::<Compact, Q4, B>(weights, x, row_ptr, slice.clone(), dst);
+                }
+                QuantFormat::T2b128 => {
+                    quant_single::<Compact, T2, B>(weights, x, row_ptr, slice.clone(), dst);
+                }
+            }
+        }
+        for (idx, &values) in dst.iter().enumerate() {
+            store(0, slice.start + idx * QUAD, values);
+        }
+    }
+}
+
 /// How one quantized format stores a quad's block of 32 weights.
 trait Format {
     /// Words of a quad block, each holding the codes of `CHUNKS / WORDS` chunks: chunk `c`'s
     /// are part `c / WORDS` of word `c % WORDS`.
     const WORDS: usize;
+    const PARTS: usize = CHUNKS / Self::WORDS;
     const QUAD_BYTES: usize = Self::WORDS * WORD;
     /// Blocks along a row that share one weight scale (and one activation scale): a group.
     const BLOCKS_PER_GROUP: usize = 1;
+    /// Low-bit mask per byte for packed formats (`0` when unpacked).
+    const MASK: u8 = 0;
 
-    /// The codes of chunk `part` of `word`.
-    fn chunk<B: Backend>(word: B::Chunk, part: usize) -> B::Chunk;
+    /// Extracts chunk `PART` (`0..PARTS`) from `word` using the hoisted `mask`.
+    fn part<B: Backend, const PART: usize>(word: B::Chunk, mask: B::Chunk) -> B::Chunk;
+
+    /// Whether `I16_ACC` backends subtract `Q7`'s zero point (64) and flush every 4 words.
+    const SIGNED_Q7: bool = false;
+
+    fn seed<B: Backend>(correction: i32) -> B::Dots {
+        B::seed::<false>(correction)
+    }
+
+    fn prepare_weights<B: Backend>(chunk: B::Chunk) -> B::Weights {
+        B::prepare_weights::<false>(chunk)
+    }
 }
 
 struct Q7;
@@ -442,29 +612,54 @@ struct T2;
 
 impl Format for Q7 {
     const WORDS: usize = CHUNKS;
+    const SIGNED_Q7: bool = true;
 
     #[inline(always)]
-    fn chunk<B: Backend>(word: B::Chunk, _part: usize) -> B::Chunk {
+    fn part<B: Backend, const PART: usize>(word: B::Chunk, _mask: B::Chunk) -> B::Chunk {
         word
+    }
+
+    #[inline(always)]
+    fn seed<B: Backend>(correction: i32) -> B::Dots {
+        B::seed::<true>(correction)
+    }
+
+    #[inline(always)]
+    fn prepare_weights<B: Backend>(chunk: B::Chunk) -> B::Weights {
+        B::prepare_weights::<true>(chunk)
     }
 }
 
 impl Format for Q4 {
     const WORDS: usize = CHUNKS / 2;
+    const MASK: u8 = 0x0f;
 
     #[inline(always)]
-    fn chunk<B: Backend>(word: B::Chunk, part: usize) -> B::Chunk {
-        B::nibbles(word, part)
+    fn part<B: Backend, const PART: usize>(word: B::Chunk, mask: B::Chunk) -> B::Chunk {
+        if PART == 0 {
+            B::and_chunk(word, mask)
+        } else if B::I16_ACC {
+            B::and_chunk(B::shr_chunk::<4>(word), mask)
+        } else {
+            B::shr_chunk::<4>(word)
+        }
     }
 }
 
 impl Format for T2 {
     const WORDS: usize = CHUNKS / 4;
     const BLOCKS_PER_GROUP: usize = TERNARY_GROUP / BLOCK;
+    const MASK: u8 = 0b11;
 
     #[inline(always)]
-    fn chunk<B: Backend>(word: B::Chunk, part: usize) -> B::Chunk {
-        B::bit_pairs(word, part)
+    fn part<B: Backend, const PART: usize>(word: B::Chunk, mask: B::Chunk) -> B::Chunk {
+        match PART {
+            0 => B::and_chunk(word, mask),
+            1 => B::and_chunk(B::shr_chunk::<2>(word), mask),
+            2 => B::and_chunk(B::shr_chunk::<4>(word), mask),
+            _ if B::I16_ACC => B::and_chunk(B::shr_chunk::<6>(word), mask),
+            _ => B::shr_chunk::<6>(word),
+        }
     }
 }
 
@@ -506,13 +701,564 @@ impl<B: Backend> Activations<B> for Broadcast {
     }
 }
 
-/// Quads per pass of a tile: 16 output columns.
-const QUADS: usize = 4;
-/// The widest rows a full tile broadcasts beforehand: four of them, broadcast, are a quarter
-/// of a 128 KB L1 beside a pass's weights; wider, the copy costs more than its broadcasts.
-const BROADCAST_COLS: usize = 2048;
+/// Widest rows broadcast directly in one pass (`4 × 4096 / 4 × 16 = 64 KB`, half of L1);
+/// wider matrices K-tile in `BROADCAST_COLS` chunks.
+const BROADCAST_COLS: usize = 4096;
 /// The rows of the tallest tile (`Backend::TILE`).
-const MAX_TILE: usize = 6;
+const MAX_TILE: usize = 4;
+
+#[inline(always)]
+fn format_mask<F: Format, B: Backend>() -> B::Chunk {
+    if F::MASK == 0 {
+        B::splat_u8(0)
+    } else {
+        B::splat_u8(F::MASK)
+    }
+}
+
+/// Single-row quantized matmul for decode: two quads per pass with independent accumulators per
+/// group to hide dot-product latency, shared across every caller (`store`-independent) so V8
+/// compiles one copy per format once and reuses it across every layer.
+#[inline(never)]
+fn quant_single<A: Activations<B>, F: Format, B: Backend>(
+    weights: &QuantWeights,
+    x: &Quantized,
+    row_ptr: *const u8,
+    cols: Range<usize>,
+    out: &mut [[f32; QUAD]],
+) {
+    let blocks = weights.cols / BLOCK;
+    let groups = blocks / F::BLOCKS_PER_GROUP;
+    let quads = cols.end / QUAD;
+    let first_quad = cols.start / QUAD;
+    assert!(
+        weights.quants.len() >= quads * blocks * F::QUAD_BYTES
+            && weights.scales.len() >= quads * groups * QUAD
+            && out.len() >= quads - first_quad,
+        "weights and output cover the columns"
+    );
+    assert!(
+        x.quants.len() >= weights.cols && x.scales.len() >= groups && x.corrections.len() >= groups,
+        "activations cover the row"
+    );
+    let mask = format_mask::<F, B>();
+    let one = black_box(1);
+    if one == 0 {
+        return;
+    }
+    let pairs_end = first_quad + (quads - first_quad) / 2 * 2;
+    for quad in (first_quad..pairs_end).step_by(2) {
+        let (mut sum0, mut sum1) = (B::zero(), B::zero());
+        for group in 0..groups {
+            // SAFETY: bounds checked above for `group < groups` and `quad + 1 < quads`.
+            let correction = unsafe { *x.corrections.get_unchecked(group) };
+            let (dots0, dots1) = if !B::I16_ACC {
+                single_group_pair::<A, F, B>(weights, row_ptr, (quad, group, one), correction, mask)
+            } else {
+                single_group_pair_i16::<A, F, B>(
+                    weights,
+                    row_ptr,
+                    (quad, group, one),
+                    correction,
+                    mask,
+                )
+            };
+            // SAFETY: `(quad + 1) * groups + group < quads * groups` and `group < groups`.
+            let (scales0, scales1, row_scale) = unsafe {
+                let scale0 = (quad * groups + group) * QUAD;
+                let scale1 = ((quad + 1) * groups + group) * QUAD;
+                (
+                    B::load_scales(weights.scales.as_ptr().add(scale0)),
+                    B::load_scales(weights.scales.as_ptr().add(scale1)),
+                    *x.scales.get_unchecked(group),
+                )
+            };
+            sum0 = B::scale(sum0, dots0, (scales0, row_scale));
+            sum1 = B::scale(sum1, dots1, (scales1, row_scale));
+        }
+        out[quad - first_quad] = B::lanes(sum0);
+        out[quad + 1 - first_quad] = B::lanes(sum1);
+    }
+    if pairs_end < quads {
+        out[pairs_end - first_quad] = quant_single_odd::<A, F, B>(weights, x, row_ptr, pairs_end);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn quant_single_odd<A: Activations<B>, F: Format, B: Backend>(
+    weights: &QuantWeights,
+    x: &Quantized,
+    row_ptr: *const u8,
+    quad: usize,
+) -> [f32; QUAD] {
+    let groups = weights.cols / (BLOCK * F::BLOCKS_PER_GROUP);
+    let mask = format_mask::<F, B>();
+    let mut sum = B::zero();
+    for group in 0..groups {
+        // SAFETY: caller asserted `quad` and `group` within weights and activations.
+        let correction = unsafe { *x.corrections.get_unchecked(group) };
+        let dots = single_group::<A, F, B>(weights, row_ptr, (quad, group), correction, mask);
+        // SAFETY: `quad * groups + group` within asserted scales.
+        let (column_scales, row_scale) = unsafe {
+            let scale_at = (quad * groups + group) * QUAD;
+            (
+                B::load_scales(weights.scales.as_ptr().add(scale_at)),
+                *x.scales.get_unchecked(group),
+            )
+        };
+        sum = B::scale(sum, dots, (column_scales, row_scale));
+    }
+    B::lanes(sum)
+}
+
+#[inline(always)]
+unsafe fn single_pair_ptrs<A: Activations<B>, F: Format, B: Backend>(
+    weights: &QuantWeights,
+    row_ptr: *const u8,
+    quad: usize,
+    group: usize,
+) -> (*const u8, *const u8, *const u8) {
+    let blocks = weights.cols / BLOCK;
+    let block0 = group * F::BLOCKS_PER_GROUP;
+    let quad_stride = blocks * F::QUAD_BYTES;
+    // SAFETY: forwarded from caller, which asserted `quad + 2` and `group` in bounds.
+    unsafe {
+        let base = weights
+            .quants
+            .as_ptr()
+            .add((quad * blocks + block0) * F::QUAD_BYTES);
+        (
+            base,
+            base.add(quad_stride),
+            row_ptr.add(block0 * CHUNKS * A::CHUNK_BYTES),
+        )
+    }
+}
+
+/// Two-quad group dot product for decode on `I16_ACC` (wasm SIMD128): halves activation loads
+/// and keeps 4 `i16x8` accumulator pairs in flight (`8` regs) without spilling.
+#[inline(always)]
+fn single_group_pair_i16<A: Activations<B>, F: Format, B: Backend>(
+    weights: &QuantWeights,
+    row_ptr: *const u8,
+    (quad, group, one): (usize, usize, usize),
+    correction: i32,
+    mask: B::Chunk,
+) -> (B::Dots, B::Dots) {
+    // SAFETY: caller asserted `weights` covers `quad + 2` and `row_ptr` covers `group`.
+    let ptrs = unsafe { single_pair_ptrs::<A, F, B>(weights, row_ptr, quad, group) };
+    let (a0, a1, b0, b1) = if F::PARTS == 1 {
+        // SAFETY: `ptrs` covers the Q7 block bytes and row chunks.
+        unsafe { single_pair_i16_q7::<A, F, B>(ptrs, one) }
+    } else if F::PARTS == 2 {
+        // SAFETY: `ptrs` covers the Q4 block bytes and row chunks.
+        unsafe { single_pair_i16_q4::<A, F, B>(ptrs, one, mask) }
+    } else {
+        // SAFETY: `ptrs` covers the T2 group bytes and row chunks.
+        unsafe { single_pair_i16_t2::<A, F, B>(ptrs, one, mask) }
+    };
+    let seed = F::seed::<B>(correction);
+    (
+        B::flush_acc(B::flush_acc(seed, a0), a1),
+        B::flush_acc(B::flush_acc(seed, b0), b1),
+    )
+}
+
+#[inline(always)]
+unsafe fn single_pair_i16_q7<A: Activations<B>, F: Format, B: Backend>(
+    (q0, q1, act_ptr): (*const u8, *const u8, *const u8),
+    one: usize,
+) -> (B::Acc, B::Acc, B::Acc, B::Acc) {
+    let (mut a0, mut a1, mut b0, mut b1) =
+        (B::zero_acc(), B::zero_acc(), B::zero_acc(), B::zero_acc());
+    for pair in 0..4 * one {
+        let base = pair * 2;
+        // SAFETY: `base + 0..2 < 8`, within asserted Q7 block bytes and row chunks.
+        unsafe {
+            let x0 = A::chunk(act_ptr.add(base * A::CHUNK_BYTES));
+            let x1 = A::chunk(act_ptr.add((base + 1) * A::CHUNK_BYTES));
+            let wa0 = F::prepare_weights::<B>(B::load_word(q0.add(base * WORD)));
+            let wb0 = F::prepare_weights::<B>(B::load_word(q1.add(base * WORD)));
+            let wa1 = F::prepare_weights::<B>(B::load_word(q0.add((base + 1) * WORD)));
+            let wb1 = F::prepare_weights::<B>(B::load_word(q1.add((base + 1) * WORD)));
+            a0 = B::dot_acc(a0, x0, wa0);
+            b0 = B::dot_acc(b0, x0, wb0);
+            a1 = B::dot_acc(a1, x1, wa1);
+            b1 = B::dot_acc(b1, x1, wb1);
+        }
+    }
+    (a0, a1, b0, b1)
+}
+
+#[inline(always)]
+unsafe fn single_pair_i16_q4<A: Activations<B>, F: Format, B: Backend>(
+    (q0, q1, act_ptr): (*const u8, *const u8, *const u8),
+    one: usize,
+    mask: B::Chunk,
+) -> (B::Acc, B::Acc, B::Acc, B::Acc) {
+    let (mut a0, mut a1, mut b0, mut b1) =
+        (B::zero_acc(), B::zero_acc(), B::zero_acc(), B::zero_acc());
+    for word in 0..F::WORDS * one {
+        // SAFETY: `word < 4`, within asserted Q4 block bytes and row chunks.
+        unsafe {
+            let r0 = B::load_word(q0.add(word * WORD));
+            let r1 = B::load_word(q1.add(word * WORD));
+            let x0 = A::chunk(act_ptr.add(word * A::CHUNK_BYTES));
+            let x1 = A::chunk(act_ptr.add((word + F::WORDS) * A::CHUNK_BYTES));
+            a0 = B::dot_acc(a0, x0, F::prepare_weights::<B>(F::part::<B, 0>(r0, mask)));
+            b0 = B::dot_acc(b0, x0, F::prepare_weights::<B>(F::part::<B, 0>(r1, mask)));
+            a1 = B::dot_acc(a1, x1, F::prepare_weights::<B>(F::part::<B, 1>(r0, mask)));
+            b1 = B::dot_acc(b1, x1, F::prepare_weights::<B>(F::part::<B, 1>(r1, mask)));
+        }
+    }
+    (a0, a1, b0, b1)
+}
+
+#[inline(always)]
+unsafe fn single_pair_i16_t2<A: Activations<B>, F: Format, B: Backend>(
+    (q0, q1, act_ptr): (*const u8, *const u8, *const u8),
+    one: usize,
+    mask: B::Chunk,
+) -> (B::Acc, B::Acc, B::Acc, B::Acc) {
+    let (mut a0, mut a1, mut b0, mut b1) =
+        (B::zero_acc(), B::zero_acc(), B::zero_acc(), B::zero_acc());
+    for index in 0..F::BLOCKS_PER_GROUP * F::WORDS * one {
+        let (block, word) = (index / F::WORDS, index % F::WORDS);
+        let base = block * CHUNKS + word;
+        // SAFETY: `index < 8` and `base + part * 2 < 32`, within asserted bounds.
+        unsafe {
+            let mut r0 = B::load_word(q0.add(index * WORD));
+            let mut r1 = B::load_word(q1.add(index * WORD));
+            for part in 0..2 * one {
+                let c0 = base + (part * 2) * F::WORDS;
+                let c1 = base + (part * 2 + 1) * F::WORDS;
+                let x0 = A::chunk(act_ptr.add(c0 * A::CHUNK_BYTES));
+                let x1 = A::chunk(act_ptr.add(c1 * A::CHUNK_BYTES));
+                a0 = B::dot_acc(a0, x0, F::prepare_weights::<B>(B::and_chunk(r0, mask)));
+                b0 = B::dot_acc(b0, x0, F::prepare_weights::<B>(B::and_chunk(r1, mask)));
+                r0 = B::shr_chunk::<2>(r0);
+                r1 = B::shr_chunk::<2>(r1);
+                a1 = B::dot_acc(a1, x1, F::prepare_weights::<B>(B::and_chunk(r0, mask)));
+                b1 = B::dot_acc(b1, x1, F::prepare_weights::<B>(B::and_chunk(r1, mask)));
+                r0 = B::shr_chunk::<2>(r0);
+                r1 = B::shr_chunk::<2>(r1);
+            }
+        }
+    }
+    (a0, a1, b0, b1)
+}
+
+/// Two-quad multi-accumulator group dot product for decode (`ROWS == 1`, `!I16_ACC`):
+/// keeps 8 independent dot accumulators in flight without spilling in V8.
+#[inline(always)]
+fn single_group_pair<A: Activations<B>, F: Format, B: Backend>(
+    weights: &QuantWeights,
+    row_ptr: *const u8,
+    (quad, group, one): (usize, usize, usize),
+    correction: i32,
+    mask: B::Chunk,
+) -> (B::Dots, B::Dots) {
+    // SAFETY: caller asserted `weights` covers `quad + 2` and `row_ptr` covers `group`.
+    let ptrs = unsafe { single_pair_ptrs::<A, F, B>(weights, row_ptr, quad, group) };
+    let seed = F::seed::<B>(correction);
+    if F::PARTS == 1 {
+        // SAFETY: `ptrs` covers the Q7 block bytes and row chunks.
+        unsafe { single_pair_q7::<A, F, B>(ptrs, seed, one) }
+    } else if F::PARTS == 2 {
+        // SAFETY: `ptrs` covers the Q4 block bytes and row chunks.
+        unsafe { single_pair_q4::<A, F, B>(ptrs, seed, mask) }
+    } else {
+        // SAFETY: `ptrs` covers the T2 group bytes and row chunks.
+        unsafe { single_pair_t2::<A, F, B>(ptrs, seed, mask, one) }
+    }
+}
+
+#[inline(always)]
+unsafe fn single_pair_q7<A: Activations<B>, F: Format, B: Backend>(
+    (q0, q1, act_ptr): (*const u8, *const u8, *const u8),
+    seed: B::Dots,
+    one: usize,
+) -> (B::Dots, B::Dots) {
+    let (mut a0, mut a1, mut a2, mut a3) = (seed, B::zero_dots(), B::zero_dots(), B::zero_dots());
+    let (mut b0, mut b1, mut b2, mut b3) = (seed, B::zero_dots(), B::zero_dots(), B::zero_dots());
+    for half in 0..2 * one {
+        let base = half * 4;
+        // SAFETY: `base + 0..4 < 8`, within asserted Q7 block bytes and row chunks.
+        unsafe {
+            let x0 = A::chunk(act_ptr.add(base * A::CHUNK_BYTES));
+            let x1 = A::chunk(act_ptr.add((base + 1) * A::CHUNK_BYTES));
+            let x2 = A::chunk(act_ptr.add((base + 2) * A::CHUNK_BYTES));
+            let x3 = A::chunk(act_ptr.add((base + 3) * A::CHUNK_BYTES));
+            a0 = B::dot(
+                a0,
+                x0,
+                F::prepare_weights::<B>(B::load_word(q0.add(base * WORD))),
+            );
+            b0 = B::dot(
+                b0,
+                x0,
+                F::prepare_weights::<B>(B::load_word(q1.add(base * WORD))),
+            );
+            a1 = B::dot(
+                a1,
+                x1,
+                F::prepare_weights::<B>(B::load_word(q0.add((base + 1) * WORD))),
+            );
+            b1 = B::dot(
+                b1,
+                x1,
+                F::prepare_weights::<B>(B::load_word(q1.add((base + 1) * WORD))),
+            );
+            a2 = B::dot(
+                a2,
+                x2,
+                F::prepare_weights::<B>(B::load_word(q0.add((base + 2) * WORD))),
+            );
+            b2 = B::dot(
+                b2,
+                x2,
+                F::prepare_weights::<B>(B::load_word(q1.add((base + 2) * WORD))),
+            );
+            a3 = B::dot(
+                a3,
+                x3,
+                F::prepare_weights::<B>(B::load_word(q0.add((base + 3) * WORD))),
+            );
+            b3 = B::dot(
+                b3,
+                x3,
+                F::prepare_weights::<B>(B::load_word(q1.add((base + 3) * WORD))),
+            );
+        }
+    }
+    (
+        B::add_dots(B::add_dots(a0, a1), B::add_dots(a2, a3)),
+        B::add_dots(B::add_dots(b0, b1), B::add_dots(b2, b3)),
+    )
+}
+
+#[inline(always)]
+unsafe fn single_pair_q4<A: Activations<B>, F: Format, B: Backend>(
+    (q0, q1, act_ptr): (*const u8, *const u8, *const u8),
+    seed: B::Dots,
+    mask: B::Chunk,
+) -> (B::Dots, B::Dots) {
+    let (mut a0, mut a1, mut a2, mut a3) = (seed, B::zero_dots(), B::zero_dots(), B::zero_dots());
+    let (mut b0, mut b1, mut b2, mut b3) = (seed, B::zero_dots(), B::zero_dots(), B::zero_dots());
+    for half in 0..2 {
+        let w0 = half * 2;
+        let w1 = w0 + 1;
+        // SAFETY: `w0, w1 < 4`, within asserted Q4 block bytes and row chunks.
+        unsafe {
+            let r00 = B::load_word(q0.add(w0 * WORD));
+            let r10 = B::load_word(q1.add(w0 * WORD));
+            let r01 = B::load_word(q0.add(w1 * WORD));
+            let r11 = B::load_word(q1.add(w1 * WORD));
+            let x0 = A::chunk(act_ptr.add(w0 * A::CHUNK_BYTES));
+            let x1 = A::chunk(act_ptr.add(w1 * A::CHUNK_BYTES));
+            let x2 = A::chunk(act_ptr.add((w0 + F::WORDS) * A::CHUNK_BYTES));
+            let x3 = A::chunk(act_ptr.add((w1 + F::WORDS) * A::CHUNK_BYTES));
+            a0 = B::dot(a0, x0, F::prepare_weights::<B>(F::part::<B, 0>(r00, mask)));
+            b0 = B::dot(b0, x0, F::prepare_weights::<B>(F::part::<B, 0>(r10, mask)));
+            a1 = B::dot(a1, x1, F::prepare_weights::<B>(F::part::<B, 0>(r01, mask)));
+            b1 = B::dot(b1, x1, F::prepare_weights::<B>(F::part::<B, 0>(r11, mask)));
+            a2 = B::dot(a2, x2, F::prepare_weights::<B>(F::part::<B, 1>(r00, mask)));
+            b2 = B::dot(b2, x2, F::prepare_weights::<B>(F::part::<B, 1>(r10, mask)));
+            a3 = B::dot(a3, x3, F::prepare_weights::<B>(F::part::<B, 1>(r01, mask)));
+            b3 = B::dot(b3, x3, F::prepare_weights::<B>(F::part::<B, 1>(r11, mask)));
+        }
+    }
+    (
+        B::add_dots(B::add_dots(a0, a1), B::add_dots(a2, a3)),
+        B::add_dots(B::add_dots(b0, b1), B::add_dots(b2, b3)),
+    )
+}
+
+#[inline(always)]
+unsafe fn single_pair_t2<A: Activations<B>, F: Format, B: Backend>(
+    (q0, q1, act_ptr): (*const u8, *const u8, *const u8),
+    seed: B::Dots,
+    mask: B::Chunk,
+    one: usize,
+) -> (B::Dots, B::Dots) {
+    let (mut a0, mut a1, mut a2, mut a3) = (seed, B::zero_dots(), B::zero_dots(), B::zero_dots());
+    let (mut b0, mut b1, mut b2, mut b3) = (seed, B::zero_dots(), B::zero_dots(), B::zero_dots());
+    for index in 0..F::BLOCKS_PER_GROUP * F::WORDS * one {
+        let (block, word) = (index / F::WORDS, index % F::WORDS);
+        let base = block * CHUNKS + word;
+        // SAFETY: `index < 8` and `base + part * 2 < 32`, within asserted bounds.
+        unsafe {
+            let r0 = B::load_word(q0.add(index * WORD));
+            let r1 = B::load_word(q1.add(index * WORD));
+            let x0 = A::chunk(act_ptr.add(base * A::CHUNK_BYTES));
+            let x1 = A::chunk(act_ptr.add((base + 2) * A::CHUNK_BYTES));
+            let x2 = A::chunk(act_ptr.add((base + 4) * A::CHUNK_BYTES));
+            let x3 = A::chunk(act_ptr.add((base + 6) * A::CHUNK_BYTES));
+            a0 = B::dot(a0, x0, F::prepare_weights::<B>(F::part::<B, 0>(r0, mask)));
+            b0 = B::dot(b0, x0, F::prepare_weights::<B>(F::part::<B, 0>(r1, mask)));
+            a1 = B::dot(a1, x1, F::prepare_weights::<B>(F::part::<B, 1>(r0, mask)));
+            b1 = B::dot(b1, x1, F::prepare_weights::<B>(F::part::<B, 1>(r1, mask)));
+            a2 = B::dot(a2, x2, F::prepare_weights::<B>(F::part::<B, 2>(r0, mask)));
+            b2 = B::dot(b2, x2, F::prepare_weights::<B>(F::part::<B, 2>(r1, mask)));
+            a3 = B::dot(a3, x3, F::prepare_weights::<B>(F::part::<B, 3>(r0, mask)));
+            b3 = B::dot(b3, x3, F::prepare_weights::<B>(F::part::<B, 3>(r1, mask)));
+        }
+    }
+    (
+        B::add_dots(B::add_dots(a0, a1), B::add_dots(a2, a3)),
+        B::add_dots(B::add_dots(b0, b1), B::add_dots(b2, b3)),
+    )
+}
+
+/// Multi-accumulator single-stream group dot product for decode (`ROWS == 1`), using constant
+/// accumulator lanes so LLVM keeps every accumulator in registers (never linear memory).
+#[inline(always)]
+fn single_group<A: Activations<B>, F: Format, B: Backend>(
+    weights: &QuantWeights,
+    row_ptr: *const u8,
+    (quad, group): (usize, usize),
+    correction: i32,
+    mask: B::Chunk,
+) -> B::Dots {
+    let blocks = weights.cols / BLOCK;
+    let block0 = group * F::BLOCKS_PER_GROUP;
+    // SAFETY: caller asserted `weights` and `row_ptr` cover `quad` and `group`.
+    let (quad_ptr, act_ptr) = unsafe {
+        (
+            weights
+                .quants
+                .as_ptr()
+                .add((quad * blocks + block0) * F::QUAD_BYTES),
+            row_ptr.add(block0 * CHUNKS * A::CHUNK_BYTES),
+        )
+    };
+    if !B::I16_ACC {
+        return single_group_dots::<A, F, B>(quad_ptr, act_ptr, correction, mask);
+    }
+    single_group_i16::<A, F, B>(quad_ptr, act_ptr, correction, mask)
+}
+
+#[inline(always)]
+fn single_group_dots<A: Activations<B>, F: Format, B: Backend>(
+    quad_ptr: *const u8,
+    act_ptr: *const u8,
+    correction: i32,
+    mask: B::Chunk,
+) -> B::Dots {
+    let (mut d0, mut d1, mut d2, mut d3) = (
+        F::seed::<B>(correction),
+        B::zero_dots(),
+        B::zero_dots(),
+        B::zero_dots(),
+    );
+    if F::PARTS == 1 {
+        for base in [0usize, 4] {
+            // SAFETY: `base + 0..4 < 8`, within the asserted Q7 block bytes and row chunks.
+            unsafe {
+                let c0 = F::prepare_weights::<B>(B::load_word(quad_ptr.add(base * WORD)));
+                let c1 = F::prepare_weights::<B>(B::load_word(quad_ptr.add((base + 1) * WORD)));
+                let c2 = F::prepare_weights::<B>(B::load_word(quad_ptr.add((base + 2) * WORD)));
+                let c3 = F::prepare_weights::<B>(B::load_word(quad_ptr.add((base + 3) * WORD)));
+                d0 = B::dot(d0, A::chunk(act_ptr.add(base * A::CHUNK_BYTES)), c0);
+                d1 = B::dot(d1, A::chunk(act_ptr.add((base + 1) * A::CHUNK_BYTES)), c1);
+                d2 = B::dot(d2, A::chunk(act_ptr.add((base + 2) * A::CHUNK_BYTES)), c2);
+                d3 = B::dot(d3, A::chunk(act_ptr.add((base + 3) * A::CHUNK_BYTES)), c3);
+            }
+        }
+    } else if F::PARTS == 2 {
+        // SAFETY: Q4 has 4 words per block, 2 parts per word, within asserted bounds.
+        unsafe {
+            let step = |dot: B::Dots, word: usize| {
+                let raw = B::load_word(quad_ptr.add(word * WORD));
+                let low = F::prepare_weights::<B>(F::part::<B, 0>(raw, mask));
+                let high = F::prepare_weights::<B>(F::part::<B, 1>(raw, mask));
+                let a0 = A::chunk(act_ptr.add(word * A::CHUNK_BYTES));
+                let a1 = A::chunk(act_ptr.add((word + F::WORDS) * A::CHUNK_BYTES));
+                B::dot(B::dot(dot, a0, low), a1, high)
+            };
+            d0 = step(d0, 0);
+            d1 = step(d1, 1);
+            d2 = step(d2, 2);
+            d3 = step(d3, 3);
+        }
+    } else {
+        for index in 0..F::BLOCKS_PER_GROUP * F::WORDS {
+            let (block, word) = (index / F::WORDS, index % F::WORDS);
+            let base = block * CHUNKS + word;
+            // SAFETY: `index < 8` and `base + part * 2 < 32`, within asserted bounds.
+            unsafe {
+                let raw = B::load_word(quad_ptr.add(index * WORD));
+                let p0 = F::prepare_weights::<B>(F::part::<B, 0>(raw, mask));
+                let p1 = F::prepare_weights::<B>(F::part::<B, 1>(raw, mask));
+                let p2 = F::prepare_weights::<B>(F::part::<B, 2>(raw, mask));
+                let p3 = F::prepare_weights::<B>(F::part::<B, 3>(raw, mask));
+                d0 = B::dot(d0, A::chunk(act_ptr.add(base * A::CHUNK_BYTES)), p0);
+                d1 = B::dot(d1, A::chunk(act_ptr.add((base + 2) * A::CHUNK_BYTES)), p1);
+                d2 = B::dot(d2, A::chunk(act_ptr.add((base + 4) * A::CHUNK_BYTES)), p2);
+                d3 = B::dot(d3, A::chunk(act_ptr.add((base + 6) * A::CHUNK_BYTES)), p3);
+            }
+        }
+    }
+    B::add_dots(B::add_dots(d0, d1), B::add_dots(d2, d3))
+}
+
+#[inline(always)]
+fn single_group_i16<A: Activations<B>, F: Format, B: Backend>(
+    quad_ptr: *const u8,
+    act_ptr: *const u8,
+    correction: i32,
+    mask: B::Chunk,
+) -> B::Dots {
+    let (mut acc0, mut acc1) = (B::zero_acc(), B::zero_acc());
+    if F::PARTS == 1 {
+        for base in [0usize, 2, 4, 6] {
+            // SAFETY: `base + 0..2 < 8`, within asserted Q7 block bytes and row chunks.
+            unsafe {
+                let w0 = F::prepare_weights::<B>(B::load_word(quad_ptr.add(base * WORD)));
+                let w1 = F::prepare_weights::<B>(B::load_word(quad_ptr.add((base + 1) * WORD)));
+                acc0 = B::dot_acc(acc0, A::chunk(act_ptr.add(base * A::CHUNK_BYTES)), w0);
+                acc1 = B::dot_acc(acc1, A::chunk(act_ptr.add((base + 1) * A::CHUNK_BYTES)), w1);
+            }
+        }
+    } else if F::PARTS == 2 {
+        for word in 0..F::WORDS {
+            // SAFETY: `word < 4`, within asserted Q4 block bytes and row chunks.
+            unsafe {
+                let raw = B::load_word(quad_ptr.add(word * WORD));
+                let w0 = F::prepare_weights::<B>(F::part::<B, 0>(raw, mask));
+                let w1 = F::prepare_weights::<B>(F::part::<B, 1>(raw, mask));
+                acc0 = B::dot_acc(acc0, A::chunk(act_ptr.add(word * A::CHUNK_BYTES)), w0);
+                acc1 = B::dot_acc(
+                    acc1,
+                    A::chunk(act_ptr.add((word + F::WORDS) * A::CHUNK_BYTES)),
+                    w1,
+                );
+            }
+        }
+    } else {
+        for index in 0..F::BLOCKS_PER_GROUP * F::WORDS {
+            let (block, word) = (index / F::WORDS, index % F::WORDS);
+            let base = block * CHUNKS + word;
+            // SAFETY: `index < 8` and `base + part * 2 < 32`, within asserted bounds.
+            unsafe {
+                let raw = B::load_word(quad_ptr.add(index * WORD));
+                let p0 = F::prepare_weights::<B>(F::part::<B, 0>(raw, mask));
+                let p1 = F::prepare_weights::<B>(F::part::<B, 1>(raw, mask));
+                let p2 = F::prepare_weights::<B>(F::part::<B, 2>(raw, mask));
+                let p3 = F::prepare_weights::<B>(F::part::<B, 3>(raw, mask));
+                acc0 = B::dot_acc(acc0, A::chunk(act_ptr.add(base * A::CHUNK_BYTES)), p0);
+                acc1 = B::dot_acc(acc1, A::chunk(act_ptr.add((base + 2) * A::CHUNK_BYTES)), p1);
+                acc0 = B::dot_acc(acc0, A::chunk(act_ptr.add((base + 4) * A::CHUNK_BYTES)), p2);
+                acc1 = B::dot_acc(acc1, A::chunk(act_ptr.add((base + 6) * A::CHUNK_BYTES)), p3);
+            }
+        }
+    }
+    B::flush_acc(B::flush_acc(F::seed::<B>(correction), acc0), acc1)
+}
+
+/// Output quads per N-panel when K-tiling wide matrices (`128` quads × `4` rows = `8 KB` in L1).
+const KPANEL_QUADS: usize = 128;
 
 /// Never inlined: V8 optimizes a wasm function only on a later call, once its tiering budget is
 /// spent, never a loop already running (no on-stack replacement), so the hot loops live in a
@@ -540,48 +1286,242 @@ fn quant_tiles<F: Format, B: Backend>(
         "activations cover the rows"
     );
     let one = black_box(1);
+    if one == 0 {
+        return;
+    }
     let mut broadcast = [const { MaybeUninit::<B::Chunk>::uninit() }; TILE_CHUNKS];
     for start in rows.clone().step_by(B::TILE) {
         let tile = (rows.end - start).min(B::TILE);
         let quants = &x.quants[start * weights.cols..(start + tile) * weights.cols];
         let mut store_tile =
             |row: usize, col: usize, values: [f32; QUAD]| store(start + row, col, values);
-        macro_rules! dispatch {
-            ($activations:ty, $first:expr, $stride:expr, $($tile:literal)*) => {{
-                let rows = Strided {
-                    first: $first,
-                    stride: $stride,
-                };
-                let span = TileSpan {
-                    first_row: start,
-                    rows,
-                    cols: cols.clone(),
-                    one,
-                };
-                match tile {
-                    $($tile => {
-                        quant_tile::<$tile, $activations, F, B>(weights, x, &span, &mut store_tile);
-                    })*
-                    _ => unreachable!("a backend's TILE is at most {MAX_TILE}"),
-                }
-            }};
-        }
         if tile == B::TILE && weights.cols <= BROADCAST_COLS {
-            broadcast_tile::<B>(quants, &mut broadcast);
+            broadcast_chunks::<B>(quants, &mut broadcast);
             let stride = weights.cols / CHUNK_INPUTS * size_of::<B::Chunk>();
-            dispatch!(Broadcast, broadcast.as_ptr().cast(), stride, 1 2 3 4 5 6);
+            let span = TileSpan {
+                first_row: start,
+                rows: Strided {
+                    first: broadcast.as_ptr().cast(),
+                    stride,
+                },
+                cols: cols.clone(),
+                one,
+            };
+            quant_tile::<4, Broadcast, F, B>(weights, x, &span, &mut store_tile);
+        } else if tile == B::TILE && weights.cols > BROADCAST_COLS {
+            quant_tile_ktiled::<4, F, B>(
+                weights,
+                x,
+                (start, cols.clone(), one),
+                &mut broadcast,
+                &mut store_tile,
+            );
         } else {
-            dispatch!(Compact, quants.as_ptr().cast(), weights.cols, 1 2 3 4 5 6);
+            dispatch_compact_tile::<F, B>(
+                weights,
+                x,
+                (tile, start, cols.clone(), one),
+                quants.as_ptr().cast(),
+                &mut store_tile,
+            );
         }
+    }
+}
+
+#[inline(always)]
+fn dispatch_compact_tile<F: Format, B: Backend>(
+    weights: &QuantWeights,
+    x: &Quantized,
+    (tile, start, cols, one): (usize, usize, Range<usize>, usize),
+    first: *const u8,
+    store: &mut impl FnMut(usize, usize, [f32; QUAD]),
+) {
+    let span = TileSpan {
+        first_row: start,
+        rows: Strided {
+            first,
+            stride: weights.cols,
+        },
+        cols,
+        one,
+    };
+    match tile {
+        1 => quant_tile::<1, Compact, F, B>(weights, x, &span, store),
+        2 => quant_tile::<2, Compact, F, B>(weights, x, &span, store),
+        3 => quant_tile::<3, Compact, F, B>(weights, x, &span, store),
+        _ => unreachable!("tail tiles have fewer than {MAX_TILE} rows"),
+    }
+}
+
+/// Broadcasts `ROWS` rows of `quants[start..start + ROWS]` for input slice `k_start..k_end`.
+fn broadcast_panel<const ROWS: usize, B: Backend>(
+    quants: &[i8],
+    width: usize,
+    (start, k_start, k_len): (usize, usize, usize),
+    chunks: &mut [MaybeUninit<B::Chunk>],
+) {
+    let row_chunks = k_len / CHUNK_INPUTS;
+    for row in 0..ROWS {
+        let src = &quants[(start + row) * width + k_start..][..k_len];
+        let dst = &mut chunks[row * row_chunks..(row + 1) * row_chunks];
+        broadcast_chunks::<B>(src, dst);
+    }
+}
+
+/// Wide-K tiled broadcast path (`weights.cols > BROADCAST_COLS`): accumulates all K-panels into
+/// `panel_sums` via the `store`-independent `quant_tile_kpanels`, then flushes to `store`.
+fn quant_tile_ktiled<const ROWS: usize, F: Format, B: Backend>(
+    weights: &QuantWeights,
+    x: &Quantized,
+    (start, cols, one): (usize, Range<usize>, usize),
+    broadcast: &mut [MaybeUninit<B::Chunk>; TILE_CHUNKS],
+    store: &mut impl FnMut(usize, usize, [f32; QUAD]),
+) {
+    let mut panel_sums = [[B::zero(); KPANEL_QUADS]; ROWS];
+    let (first_quad, end_quad) = (cols.start / QUAD, cols.end / QUAD);
+    for q_start in (first_quad..end_quad).step_by(KPANEL_QUADS) {
+        let q_end = (q_start + KPANEL_QUADS).min(end_quad);
+        quant_tile_kpanels::<ROWS, F, B>(
+            weights,
+            x,
+            (start, q_start..q_end, one),
+            broadcast,
+            &mut panel_sums,
+        );
+        for (row, row_sums) in panel_sums.iter().enumerate() {
+            for (local, &sum) in row_sums[..q_end - q_start].iter().enumerate() {
+                store(row, (q_start + local) * QUAD, B::lanes(sum));
+            }
+        }
+    }
+}
+
+#[inline(never)]
+fn quant_tile_kpanels<const ROWS: usize, F: Format, B: Backend>(
+    weights: &QuantWeights,
+    x: &Quantized,
+    (start, q_range, one): (usize, Range<usize>, usize),
+    broadcast: &mut [MaybeUninit<B::Chunk>; TILE_CHUNKS],
+    panel_sums: &mut [[B::Sums; KPANEL_QUADS]; ROWS],
+) {
+    let panel_groups = BROADCAST_COLS / (BLOCK * F::BLOCKS_PER_GROUP);
+    let total_groups = weights.cols / (BLOCK * F::BLOCKS_PER_GROUP);
+    let mut noop = |_, _, _| {};
+    for g_start in (0..total_groups).step_by(panel_groups) {
+        let g_end = (g_start + panel_groups).min(total_groups);
+        let k_start = g_start * BLOCK * F::BLOCKS_PER_GROUP;
+        let k_len = (g_end - g_start) * BLOCK * F::BLOCKS_PER_GROUP;
+        broadcast_panel::<ROWS, B>(x.quants, weights.cols, (start, k_start, k_len), broadcast);
+        let stride = k_len / CHUNK_INPUTS * size_of::<B::Chunk>();
+        let span = TileSpan {
+            first_row: start,
+            rows: Strided {
+                first: broadcast.as_ptr().cast(),
+                stride,
+            },
+            cols: q_range.start * QUAD..q_range.end * QUAD,
+            one,
+        };
+        let is_first = g_start == 0;
+        quant_tile_kpanel::<ROWS, F, B>(
+            weights,
+            x,
+            (&span, g_start..g_end),
+            (is_first, false, panel_sums),
+            &mut noop,
+        );
+    }
+}
+
+#[inline(always)]
+fn quant_tile_kpanel<const ROWS: usize, F: Format, B: Backend>(
+    weights: &QuantWeights,
+    x: &Quantized,
+    (span, group_range): (&TileSpan, Range<usize>),
+    (is_first, is_last, panel_sums): (bool, bool, &mut [[B::Sums; KPANEL_QUADS]; ROWS]),
+    store: &mut impl FnMut(usize, usize, [f32; QUAD]),
+) {
+    match B::QUADS {
+        2 => quant_kpanel_pass::<ROWS, 2, F, B>(
+            weights,
+            x,
+            (span, group_range),
+            (is_first, is_last, panel_sums),
+            store,
+        ),
+        3 => quant_kpanel_pass::<ROWS, 3, F, B>(
+            weights,
+            x,
+            (span, group_range),
+            (is_first, is_last, panel_sums),
+            store,
+        ),
+        4 => quant_kpanel_pass::<ROWS, 4, F, B>(
+            weights,
+            x,
+            (span, group_range),
+            (is_first, is_last, panel_sums),
+            store,
+        ),
+        _ => unreachable!("a backend's QUADS is 2, 3, or 4"),
+    }
+}
+
+/// Running sums of one output-quad slice across wide-K broadcast panels.
+struct PanelSlice<'a, S, const ROWS: usize> {
+    offset: usize,
+    is_first: bool,
+    is_last: bool,
+    sums: &'a mut [[S; KPANEL_QUADS]; ROWS],
+}
+
+#[inline(always)]
+fn quant_kpanel_pass<const ROWS: usize, const PASS: usize, F: Format, B: Backend>(
+    weights: &QuantWeights,
+    x: &Quantized,
+    (span, group_range): (&TileSpan, Range<usize>),
+    (is_first, is_last, panel_sums): (bool, bool, &mut [[B::Sums; KPANEL_QUADS]; ROWS]),
+    store: &mut impl FnMut(usize, usize, [f32; QUAD]),
+) {
+    let (first, end) = (span.cols.start / QUAD, span.cols.end / QUAD);
+    let full = first + (end - first) / PASS * PASS;
+    for quad in (first..full).step_by(PASS) {
+        let panel = PanelSlice {
+            offset: quad - first,
+            is_first,
+            is_last,
+            sums: panel_sums,
+        };
+        quad_pass_range::<ROWS, PASS, Broadcast, F, B>(
+            weights,
+            x,
+            (span, quad, group_range.clone()),
+            Some(panel),
+            store,
+        );
+    }
+    for quad in full..end {
+        let panel = PanelSlice {
+            offset: quad - first,
+            is_first,
+            is_last,
+            sums: panel_sums,
+        };
+        quad_pass_range::<ROWS, 1, Broadcast, F, B>(
+            weights,
+            x,
+            (span, quad, group_range.clone()),
+            Some(panel),
+            store,
+        );
     }
 }
 
 /// Chunks of the largest tile that is broadcast beforehand.
 const TILE_CHUNKS: usize = MAX_TILE * BROADCAST_COLS / CHUNK_INPUTS;
 
-/// `quants`, the rows of a tile of at most `TILE_CHUNKS` chunks, into `chunks`: each four
-/// values on every lane.
-fn broadcast_tile<B: Backend>(quants: &[i8], chunks: &mut [MaybeUninit<B::Chunk>; TILE_CHUNKS]) {
+/// `quants` into `chunks`: each four values broadcast onto every lane.
+fn broadcast_chunks<B: Backend>(quants: &[i8], chunks: &mut [MaybeUninit<B::Chunk>]) {
     for (chunk, inputs) in chunks.iter_mut().zip(quants.as_chunks::<CHUNK_INPUTS>().0) {
         // SAFETY: four readable values.
         chunk.write(unsafe { B::broadcast(inputs.as_ptr()) });
@@ -598,11 +1538,30 @@ struct TileSpan {
     one: usize,
 }
 
-/// One tile: `QUADS` quads per pass, then the quads left over one at a time. A single row
-/// (a token being written) reads its weights once from memory, and one quad per pass keeps
-/// that read one sequential stream: four interleaved streams run at half the bandwidth.
+/// One tile: `B::QUADS` quads per pass, then the quads left over one at a time.
 #[inline(always)]
 fn quant_tile<const ROWS: usize, A: Activations<B>, F: Format, B: Backend>(
+    weights: &QuantWeights,
+    x: &Quantized,
+    span: &TileSpan,
+    store: &mut impl FnMut(usize, usize, [f32; QUAD]),
+) {
+    match B::QUADS {
+        2 => quant_tile_pass::<ROWS, 2, A, F, B>(weights, x, span, store),
+        3 => quant_tile_pass::<ROWS, 3, A, F, B>(weights, x, span, store),
+        4 => quant_tile_pass::<ROWS, 4, A, F, B>(weights, x, span, store),
+        _ => unreachable!("a backend's QUADS is 2, 3, or 4"),
+    }
+}
+
+#[inline(always)]
+fn quant_tile_pass<
+    const ROWS: usize,
+    const PASS: usize,
+    A: Activations<B>,
+    F: Format,
+    B: Backend,
+>(
     weights: &QuantWeights,
     x: &Quantized,
     span: &TileSpan,
@@ -612,10 +1571,10 @@ fn quant_tile<const ROWS: usize, A: Activations<B>, F: Format, B: Backend>(
     let full = if ROWS == 1 {
         first
     } else {
-        first + (end - first) / QUADS * QUADS
+        first + (end - first) / PASS * PASS
     };
-    for quad in (first..full).step_by(QUADS) {
-        quad_pass::<ROWS, QUADS, A, F, B>(weights, x, span, quad, store);
+    for quad in (first..full).step_by(PASS) {
+        quad_pass::<ROWS, PASS, A, F, B>(weights, x, span, quad, store);
     }
     for quad in full..end {
         quad_pass::<ROWS, 1, A, F, B>(weights, x, span, quad, store);
@@ -632,86 +1591,217 @@ fn quad_pass<const ROWS: usize, const PASS: usize, A: Activations<B>, F: Format,
     first_quad: usize,
     store: &mut impl FnMut(usize, usize, [f32; QUAD]),
 ) {
-    let blocks = weights.cols / BLOCK;
-    let groups = blocks / F::BLOCKS_PER_GROUP;
-    // `quant_tiles` asserted that the weights cover the quads of `cols.end` columns (their
-    // `blocks` blocks and group scales) and the activations `rows · blocks` blocks and their
-    // group scales and corrections, and `span.rows` holds the tile's; here `first_row + ROWS ≤
-    // rows`, `first_quad + PASS ≤ cols.end / 4`, `block < blocks` and `group < groups`.
-    let load_scales = |quad: usize, group: usize| {
-        let index = (quad * groups + group) * QUAD;
-        // SAFETY: the quad's scales lie within the asserted weight scales (above).
-        unsafe { B::load_scales(weights.scales.as_ptr().add(index)) }
-    };
-    let activation = |row: usize, group: usize| (span.first_row + row) * groups + group;
-    let mut sums = [[MaybeUninit::<B::Sums>::uninit(); PASS]; ROWS];
-    // The sums live in memory between groups, behind a row stride the compiler cannot see: two
-    // rows' sums may then alias, so each is loaded where it is used and stored where it is
-    // made. As locals they are `ROWS · PASS` more vectors than V8 has registers for beside the
-    // accumulators, and it spills accumulators in the middle of their dots to make room.
-    let stride = PASS * span.one;
-    let sums_at: *mut B::Sums = sums.as_mut_ptr().cast();
-    for index in 0..ROWS * stride {
-        // Volatile: plain, the stores become one bulk fill, which V8 calls out of line for
-        // (3.6 ns a pass, a tenth of a pass over two blocks).
-        // SAFETY: `stride` is `PASS`: within `sums`.
-        unsafe { sums_at.add(index).write_volatile(B::zero()) };
-    }
-    // A trip count the compiler cannot see keeps `accumulate`'s words a loop, in which every
-    // accumulator takes one dot per word and part. Unrolled, the wasm backend nests each
-    // accumulator's dots into one expression and V8 runs them as written: one dependent chain
-    // after another, with a whole block's chunks and broadcasts live in registers it does not
-    // have. A single row is one chain per quad either way, and unrolled it does without the
-    // loop's overhead.
-    let words = if ROWS == 1 {
-        F::WORDS
+    let groups = weights.cols / (BLOCK * F::BLOCKS_PER_GROUP);
+    quad_pass_range::<ROWS, PASS, A, F, B>(weights, x, (span, first_quad, 0..groups), None, store);
+}
+
+#[inline(always)]
+fn quad_pass_range<
+    const ROWS: usize,
+    const PASS: usize,
+    A: Activations<B>,
+    F: Format,
+    B: Backend,
+>(
+    weights: &QuantWeights,
+    x: &Quantized,
+    (span, first_quad, group_range): (&TileSpan, usize, Range<usize>),
+    panel: Option<PanelSlice<'_, B::Sums, ROWS>>,
+    store: &mut impl FnMut(usize, usize, [f32; QUAD]),
+) {
+    if !B::I16_ACC && ROWS * PASS <= 12 {
+        quad_pass_reg_sums::<ROWS, PASS, A, F, B>(
+            weights,
+            x,
+            (span, first_quad, group_range),
+            panel,
+            store,
+        );
     } else {
-        F::WORDS * span.one
+        quad_pass_mem_sums::<ROWS, PASS, A, F, B>(
+            weights,
+            x,
+            (span, first_quad, group_range),
+            panel,
+            store,
+        );
+    }
+}
+
+#[inline(always)]
+fn quad_pass_reg_sums<
+    const ROWS: usize,
+    const PASS: usize,
+    A: Activations<B>,
+    F: Format,
+    B: Backend,
+>(
+    weights: &QuantWeights,
+    x: &Quantized,
+    (span, first_quad, group_range): (&TileSpan, usize, Range<usize>),
+    panel: Option<PanelSlice<'_, B::Sums, ROWS>>,
+    store: &mut impl FnMut(usize, usize, [f32; QUAD]),
+) {
+    let groups = weights.cols / (BLOCK * F::BLOCKS_PER_GROUP);
+    let step_one = if ROWS == 1 { 1 } else { span.one };
+    let mask = format_mask::<F, B>();
+    let group_base = group_range.start;
+    let mut reg_sums: [[B::Sums; PASS]; ROWS] = match &panel {
+        Some(slice) if !slice.is_first => std::array::from_fn(|row| {
+            std::array::from_fn(|quad| slice.sums[row][slice.offset + quad])
+        }),
+        _ => [[B::zero(); PASS]; ROWS],
     };
-    for group in 0..groups {
-        let mut dots: [[B::Dots; PASS]; ROWS] = std::array::from_fn(|row| {
-            // SAFETY: the correction lies within the asserted activation corrections (above).
-            [B::seed(unsafe { *x.corrections.get_unchecked(activation(row, group)) }); PASS]
+    for group in group_range {
+        let dots = accumulate_group::<ROWS, PASS, A, F, B>(
+            weights,
+            x,
+            (span, first_quad, group, group - group_base),
+            mask,
+            step_one,
+        );
+        // SAFETY: the quads' scales lie within the asserted weight scales.
+        let column_scales: [B::Sums; PASS] = std::array::from_fn(|quad| unsafe {
+            let index = ((first_quad + quad) * groups + group) * QUAD;
+            B::load_scales(weights.scales.as_ptr().add(index))
         });
-        for block in group * F::BLOCKS_PER_GROUP..(group + 1) * F::BLOCKS_PER_GROUP {
-            // SAFETY: the blocks lie within the asserted weight bytes and the tile's rows (above).
-            let (quads, rows) = unsafe {
-                let quad = weights
-                    .quants
-                    .as_ptr()
-                    .add((first_quad * blocks + block) * F::QUAD_BYTES);
-                let row = span.rows.at(0, block * CHUNKS * A::CHUNK_BYTES);
-                let quads = Strided {
-                    first: quad,
-                    stride: blocks * F::QUAD_BYTES,
-                };
-                let rows = Strided {
-                    first: row,
-                    stride: span.rows.stride,
-                };
-                (quads, rows)
+        for (row, (row_sums, row_dots)) in reg_sums.iter_mut().zip(&dots).enumerate() {
+            // SAFETY: the scale lies within the asserted activation scales.
+            let row_scale = unsafe {
+                *x.scales
+                    .get_unchecked((span.first_row + row) * groups + group)
             };
-            accumulate::<ROWS, PASS, A, F, B>(&mut dots, quads, rows, words);
+            for ((sum, dot), scales) in row_sums.iter_mut().zip(row_dots).zip(&column_scales) {
+                *sum = B::scale(*sum, *dot, (*scales, row_scale));
+            }
         }
-        let column_scales: [B::Sums; PASS] =
-            std::array::from_fn(|quad| load_scales(first_quad + quad, group));
-        for (row, row_dots) in dots.iter().enumerate() {
-            // SAFETY: the scale lies within the asserted activation scales (above).
-            let row_scale = unsafe { *x.scales.get_unchecked(activation(row, group)) };
-            for (quad, (dot, scales)) in row_dots.iter().zip(&column_scales).enumerate() {
-                // SAFETY: `row < ROWS`, `quad < PASS` and `stride` is `PASS`: within `sums`.
-                unsafe {
-                    let sum = sums_at.add(row * stride + quad);
-                    *sum = B::scale(*sum, *dot, *scales, row_scale);
+    }
+    match panel {
+        Some(slice) if !slice.is_last => {
+            for (dst_row, row_sums) in slice.sums.iter_mut().zip(reg_sums) {
+                dst_row[slice.offset..slice.offset + PASS].copy_from_slice(&row_sums);
+            }
+        }
+        _ => {
+            for (row, row_sums) in reg_sums.into_iter().enumerate() {
+                for (quad, sum) in row_sums.into_iter().enumerate() {
+                    store(row, (first_quad + quad) * QUAD, B::lanes(sum));
                 }
             }
         }
     }
-    for row in 0..ROWS {
-        for quad in 0..PASS {
-            // SAFETY: `row < ROWS`, `quad < PASS` and `stride` is `PASS`: within `sums`.
-            let sum = unsafe { *sums_at.add(row * stride + quad) };
-            store(row, (first_quad + quad) * QUAD, B::lanes(sum));
+}
+
+#[inline(always)]
+fn quad_pass_mem_sums<
+    const ROWS: usize,
+    const PASS: usize,
+    A: Activations<B>,
+    F: Format,
+    B: Backend,
+>(
+    weights: &QuantWeights,
+    x: &Quantized,
+    (span, first_quad, group_range): (&TileSpan, usize, Range<usize>),
+    panel: Option<PanelSlice<'_, B::Sums, ROWS>>,
+    store: &mut impl FnMut(usize, usize, [f32; QUAD]),
+) {
+    let groups = weights.cols / (BLOCK * F::BLOCKS_PER_GROUP);
+    let mut sums = [[MaybeUninit::<B::Sums>::uninit(); PASS]; ROWS];
+    let stride = PASS * span.one;
+    let sums_at: *mut B::Sums = sums.as_mut_ptr().cast();
+    let step_one = if ROWS == 1 { 1 } else { span.one };
+    let mask = format_mask::<F, B>();
+    let group_base = group_range.start;
+    // SAFETY: `stride` is `PASS`, so `row * stride + quad` lies within `sums`.
+    unsafe { init_mem_sums::<ROWS, PASS, B>(sums_at, stride, panel.as_ref()) };
+    for group in group_range {
+        let dots = accumulate_group::<ROWS, PASS, A, F, B>(
+            weights,
+            x,
+            (span, first_quad, group, group - group_base),
+            mask,
+            step_one,
+        );
+        // SAFETY: the quads' scales lie within the asserted weight scales.
+        let column_scales: [B::Sums; PASS] = std::array::from_fn(|quad| unsafe {
+            let index = ((first_quad + quad) * groups + group) * QUAD;
+            B::load_scales(weights.scales.as_ptr().add(index))
+        });
+        for (row, row_dots) in dots.iter().enumerate() {
+            // SAFETY: the scale lies within the asserted activation scales.
+            let row_scale = unsafe {
+                *x.scales
+                    .get_unchecked((span.first_row + row) * groups + group)
+            };
+            for (quad, (dot, scales)) in row_dots.iter().zip(&column_scales).enumerate() {
+                // SAFETY: `row < ROWS`, `quad < PASS` and `stride` is `PASS`: within `sums`.
+                unsafe {
+                    let sum = sums_at.add(row * stride + quad);
+                    *sum = B::scale(*sum, *dot, (*scales, row_scale));
+                }
+            }
+        }
+    }
+    // SAFETY: `stride` is `PASS`, so `row * stride + quad` lies within initialized `sums`.
+    unsafe { finish_mem_sums::<ROWS, PASS, B>(sums_at, stride, first_quad, panel, store) };
+}
+
+#[inline(always)]
+unsafe fn init_mem_sums<const ROWS: usize, const PASS: usize, B: Backend>(
+    sums_at: *mut B::Sums,
+    stride: usize,
+    panel: Option<&PanelSlice<'_, B::Sums, ROWS>>,
+) {
+    match panel {
+        Some(slice) if !slice.is_first => {
+            for (row, src_row) in slice.sums.iter().enumerate() {
+                for (quad, &val) in src_row[slice.offset..slice.offset + PASS]
+                    .iter()
+                    .enumerate()
+                {
+                    // SAFETY: forwarded from caller (`row * stride + quad < ROWS * PASS`).
+                    unsafe { sums_at.add(row * stride + quad).write_volatile(val) };
+                }
+            }
+        }
+        _ => {
+            for index in 0..ROWS * stride {
+                // SAFETY: forwarded from caller (`index < ROWS * PASS`).
+                unsafe { sums_at.add(index).write_volatile(B::zero()) };
+            }
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn finish_mem_sums<const ROWS: usize, const PASS: usize, B: Backend>(
+    sums_at: *const B::Sums,
+    stride: usize,
+    first_quad: usize,
+    panel: Option<PanelSlice<'_, B::Sums, ROWS>>,
+    store: &mut impl FnMut(usize, usize, [f32; QUAD]),
+) {
+    match panel {
+        Some(slice) if !slice.is_last => {
+            for (row, dst_row) in slice.sums.iter_mut().enumerate() {
+                for (quad, dst) in dst_row[slice.offset..slice.offset + PASS]
+                    .iter_mut()
+                    .enumerate()
+                {
+                    // SAFETY: forwarded from caller (`row * stride + quad < ROWS * PASS`).
+                    *dst = unsafe { *sums_at.add(row * stride + quad) };
+                }
+            }
+        }
+        _ => {
+            for row in 0..ROWS {
+                for quad in 0..PASS {
+                    // SAFETY: forwarded from caller (`row * stride + quad < ROWS * PASS`).
+                    let sum = unsafe { *sums_at.add(row * stride + quad) };
+                    store(row, (first_quad + quad) * QUAD, B::lanes(sum));
+                }
+            }
         }
     }
 }
@@ -735,28 +1825,248 @@ impl Strided {
     }
 }
 
-/// `dots[row][quad] += Σ` over one block, a word of every quad at a time (`words`, the
-/// format's `WORDS`): each of its chunks against every row's same four activations.
 #[inline(always)]
-fn accumulate<const ROWS: usize, const PASS: usize, A: Activations<B>, F: Format, B: Backend>(
-    dots: &mut [[B::Dots; PASS]; ROWS],
-    quads: Strided,
-    rows: Strided,
-    words: usize,
+unsafe fn group_ptrs<A: Activations<B>, F: Format, B: Backend>(
+    weights: &QuantWeights,
+    span: &TileSpan,
+    first_quad: usize,
+    group: usize,
+    local_group: usize,
+) -> (Strided, Strided) {
+    let blocks = weights.cols / BLOCK;
+    let block0 = group * F::BLOCKS_PER_GROUP;
+    let local_block0 = local_group * F::BLOCKS_PER_GROUP;
+    // SAFETY: forwarded from caller, which asserted weights cover `first_quad + PASS` and rows.
+    unsafe {
+        let quad = weights
+            .quants
+            .as_ptr()
+            .add((first_quad * blocks + block0) * F::QUAD_BYTES);
+        let row = span.rows.at(0, local_block0 * CHUNKS * A::CHUNK_BYTES);
+        (
+            Strided {
+                first: quad,
+                stride: blocks * F::QUAD_BYTES,
+            },
+            Strided {
+                first: row,
+                stride: span.rows.stride,
+            },
+        )
+    }
+}
+
+/// Accumulates all blocks of `group` into `dots`. On `I16_ACC` targets (`wasm32` without
+/// relaxed SIMD), accumulates in `i16x8` and flushes once per group (`Q4`/`T2`, keeping `dots`
+/// dead during the inner loop to free registers) or twice per block (`Q7`).
+#[inline(always)]
+fn accumulate_group<
+    const ROWS: usize,
+    const PASS: usize,
+    A: Activations<B>,
+    F: Format,
+    B: Backend,
+>(
+    weights: &QuantWeights,
+    x: &Quantized,
+    (span, first_quad, group, local_group): (&TileSpan, usize, usize, usize),
+    mask: B::Chunk,
+    step_one: usize,
+) -> [[B::Dots; PASS]; ROWS] {
+    let groups = weights.cols / (BLOCK * F::BLOCKS_PER_GROUP);
+    let seed_dots = || -> [[B::Dots; PASS]; ROWS] {
+        std::array::from_fn(|row| {
+            let idx = (span.first_row + row) * groups + group;
+            // SAFETY: `idx < rows * groups` asserted in `quant_tiles`.
+            [F::seed::<B>(unsafe { *x.corrections.get_unchecked(idx) }); PASS]
+        })
+    };
+    // SAFETY: callers asserted weights cover `first_quad + PASS` and `span.rows` covers `ROWS`.
+    let ptrs = unsafe { group_ptrs::<A, F, B>(weights, span, first_quad, group, local_group) };
+    let words = 0..F::BLOCKS_PER_GROUP * F::WORDS * step_one;
+    if !B::I16_ACC {
+        let mut dots = seed_dots();
+        if F::PARTS == 2 && PASS <= 3 {
+            accumulate_q4_word_outer::<ROWS, PASS, A, F, B>(&mut dots, ptrs, words, mask);
+        } else {
+            accumulate_parts::<ROWS, PASS, A, F, B, _>(&mut dots, ptrs, words, mask, B::dot);
+        }
+        return dots;
+    }
+    if F::SIGNED_Q7 {
+        let half = F::WORDS / 2;
+        let mut dots = seed_dots();
+        for first_word in [0, half] {
+            let mut acc = [[B::zero_acc(); PASS]; ROWS];
+            let slice = first_word..first_word + half * step_one;
+            accumulate_part::<ROWS, PASS, A, F, B, _, 0>(&mut acc, ptrs, slice, mask, &B::dot_acc);
+            flush_all::<ROWS, PASS, B>(&mut dots, &acc);
+        }
+        return dots;
+    }
+    let mut acc = [[B::zero_acc(); PASS]; ROWS];
+    accumulate_words_i16::<ROWS, PASS, A, F, B>(&mut acc, ptrs, (words, step_one), mask);
+    let mut dots = seed_dots();
+    flush_all::<ROWS, PASS, B>(&mut dots, &acc);
+    dots
+}
+
+/// `I16_ACC` word-outer accumulation with an opaque part loop so V8 keeps only one unpacked part
+/// live at a time.
+#[inline(always)]
+fn accumulate_words_i16<
+    const ROWS: usize,
+    const PASS: usize,
+    A: Activations<B>,
+    F: Format,
+    B: Backend,
+>(
+    acc: &mut [[B::Acc; PASS]; ROWS],
+    (quads, rows): (Strided, Strided),
+    (words, step_one): (Range<usize>, usize),
+    mask: B::Chunk,
 ) {
-    for word in 0..words {
-        // SAFETY: the word lies within the weight bytes `quant_tiles` asserted.
-        let codes: [B::Chunk; PASS] =
-            std::array::from_fn(|quad| unsafe { B::load_word(quads.at(quad, word * WORD)) });
-        for part in 0..CHUNKS / F::WORDS {
-            let chunks = codes.map(|codes| F::chunk::<B>(codes, part));
-            let chunk = part * F::WORDS + word;
-            for (row, dots) in dots.iter_mut().enumerate() {
-                // SAFETY: the chunk lies within the tile's rows.
-                let activations = unsafe { A::chunk(rows.at(row, chunk * A::CHUNK_BYTES)) };
-                for (dot, chunk) in dots.iter_mut().zip(chunks) {
-                    *dot = B::dot(*dot, activations, chunk);
+    for index in words {
+        // SAFETY: `index` lies within the group's weight bytes asserted in `quant_tiles`.
+        let mut codes: [B::Chunk; PASS] =
+            std::array::from_fn(|quad| unsafe { B::load_word(quads.at(quad, index * WORD)) });
+        let (block, word) = if F::BLOCKS_PER_GROUP == 1 {
+            (0, index)
+        } else {
+            (index / F::WORDS, index % F::WORDS)
+        };
+        let base_chunk = block * CHUNKS + word;
+        for part in 0..F::PARTS * step_one {
+            let chunks = codes.map(|code| F::prepare_weights::<B>(B::and_chunk(code, mask)));
+            codes = codes.map(|code| {
+                if F::PARTS == 2 {
+                    B::shr_chunk::<4>(code)
+                } else {
+                    B::shr_chunk::<2>(code)
                 }
+            });
+            let chunk = base_chunk + part * F::WORDS;
+            for (row, row_acc) in acc.iter_mut().enumerate() {
+                // SAFETY: `chunk` lies within the tile's rows.
+                let activations = unsafe { A::chunk(rows.at(row, chunk * A::CHUNK_BYTES)) };
+                for (slot, weight) in row_acc.iter_mut().zip(chunks) {
+                    *slot = B::dot_acc(*slot, activations, weight);
+                }
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn flush_all<const ROWS: usize, const PASS: usize, B: Backend>(
+    dots: &mut [[B::Dots; PASS]; ROWS],
+    acc: &[[B::Acc; PASS]; ROWS],
+) {
+    for (row_dots, row_acc) in dots.iter_mut().zip(acc) {
+        for (dot, &part) in row_dots.iter_mut().zip(row_acc) {
+            *dot = B::flush_acc(*dot, part);
+        }
+    }
+}
+
+/// Single-load `Q4` loop for `PASS <= 3` (`3 codes + 3 unpacked + 4 acts + 12 dots + 1 mask = 23`):
+/// loads each packed word once for both nibble parts without spilling.
+#[inline(always)]
+fn accumulate_q4_word_outer<
+    const ROWS: usize,
+    const PASS: usize,
+    A: Activations<B>,
+    F: Format,
+    B: Backend,
+>(
+    dots: &mut [[B::Dots; PASS]; ROWS],
+    (quads, rows): (Strided, Strided),
+    words: Range<usize>,
+    mask: B::Chunk,
+) {
+    for word in words {
+        // SAFETY: `word` lies within the group's weight bytes asserted in `quant_tiles`.
+        let raw: [B::Chunk; PASS] =
+            std::array::from_fn(|quad| unsafe { B::load_word(quads.at(quad, word * WORD)) });
+        let low = raw.map(|code| F::prepare_weights::<B>(F::part::<B, 0>(code, mask)));
+        for (row, row_dots) in dots.iter_mut().enumerate() {
+            // SAFETY: `word` lies within the tile's rows.
+            let act = unsafe { A::chunk(rows.at(row, word * A::CHUNK_BYTES)) };
+            for (slot, weight) in row_dots.iter_mut().zip(low) {
+                *slot = B::dot(*slot, act, weight);
+            }
+        }
+        let high = raw.map(|code| F::prepare_weights::<B>(F::part::<B, 1>(code, mask)));
+        let chunk = F::WORDS + word;
+        for (row, row_dots) in dots.iter_mut().enumerate() {
+            // SAFETY: `chunk` lies within the tile's rows.
+            let act = unsafe { A::chunk(rows.at(row, chunk * A::CHUNK_BYTES)) };
+            for (slot, weight) in row_dots.iter_mut().zip(high) {
+                *slot = B::dot(*slot, act, weight);
+            }
+        }
+    }
+}
+
+/// Runs each packed `PART` in its own word loop so V8 never holds raw words AND unpacked chunks
+/// live simultaneously across `4 × 4` accumulators (re-reads of a 64–128 byte group hit L1).
+#[inline(always)]
+fn accumulate_parts<
+    const ROWS: usize,
+    const PASS: usize,
+    A: Activations<B>,
+    F: Format,
+    B: Backend,
+    Acc: Copy,
+>(
+    acc: &mut [[Acc; PASS]; ROWS],
+    ptrs: (Strided, Strided),
+    words: Range<usize>,
+    mask: B::Chunk,
+    step: impl Fn(Acc, B::Chunk, B::Weights) -> Acc,
+) {
+    accumulate_part::<ROWS, PASS, A, F, B, _, 0>(acc, ptrs, words.clone(), mask, &step);
+    if F::PARTS >= 2 {
+        accumulate_part::<ROWS, PASS, A, F, B, _, 1>(acc, ptrs, words.clone(), mask, &step);
+    }
+    if F::PARTS >= 4 {
+        accumulate_part::<ROWS, PASS, A, F, B, _, 2>(acc, ptrs, words.clone(), mask, &step);
+        accumulate_part::<ROWS, PASS, A, F, B, _, 3>(acc, ptrs, words, mask, &step);
+    }
+}
+
+#[inline(always)]
+fn accumulate_part<
+    const ROWS: usize,
+    const PASS: usize,
+    A: Activations<B>,
+    F: Format,
+    B: Backend,
+    Acc: Copy,
+    const PART: usize,
+>(
+    acc: &mut [[Acc; PASS]; ROWS],
+    (quads, rows): (Strided, Strided),
+    words: Range<usize>,
+    mask: B::Chunk,
+    step: &impl Fn(Acc, B::Chunk, B::Weights) -> Acc,
+) {
+    for index in words {
+        let chunks: [B::Weights; PASS] = std::array::from_fn(|quad| {
+            // SAFETY: `index` lies within the group's weight bytes asserted in `quant_tiles`.
+            let raw = unsafe { B::load_word(quads.at(quad, index * WORD)) };
+            F::prepare_weights::<B>(F::part::<B, PART>(raw, mask))
+        });
+        let chunk = if F::BLOCKS_PER_GROUP == 1 {
+            PART * F::WORDS + index
+        } else {
+            (index / F::WORDS) * CHUNKS + PART * F::WORDS + (index % F::WORDS)
+        };
+        for (row, row_acc) in acc.iter_mut().enumerate() {
+            // SAFETY: `chunk` lies within the tile's rows.
+            let activations = unsafe { A::chunk(rows.at(row, chunk * A::CHUNK_BYTES)) };
+            for (slot, weight) in row_acc.iter_mut().zip(chunks) {
+                *slot = step(*slot, activations, weight);
             }
         }
     }
@@ -840,6 +2150,63 @@ mod tests {
     fn every_backend_matches_the_dequantized_product() {
         assert_matches_dequantized_product::<Active>();
         assert_matches_dequantized_product::<Scalar>();
+    }
+
+    fn assert_active_matches_scalar(
+        dtype: DType,
+        (outputs, width): (usize, usize),
+        cols: std::ops::Range<usize>,
+        rows_list: &[usize],
+    ) {
+        let values = pseudo_random(outputs * width, 31 + outputs as u32);
+        let tensor = Tensor::encode(dtype, vec![outputs, width], &values).unwrap();
+        let table = Table::new(tensor).unwrap();
+        let weights = table.matrix();
+        let span = cols.len();
+        for &rows in rows_list {
+            let x = pseudo_random(rows * width, 71 + rows as u32);
+            let mut scratch = QuantizedRows::default();
+            let input = scratch.input(&weights, &x);
+            let mut got = vec![f32::NAN; rows * span];
+            let mut want = vec![f32::NAN; rows * span];
+            matmul_with::<Active>(&weights, &input, cols.clone(), |row, col, vals| {
+                got[row * span + (col - cols.start)..][..QUAD].copy_from_slice(&vals);
+            });
+            matmul_with::<Scalar>(&weights, &input, cols.clone(), |row, col, vals| {
+                want[row * span + (col - cols.start)..][..QUAD].copy_from_slice(&vals);
+            });
+            for (index, (&actual, &expected)) in got.iter().zip(&want).enumerate() {
+                let error = (actual - expected).abs();
+                assert!(
+                    error < 1e-4 * (1.0 + expected.abs()),
+                    "{dtype:?} ({outputs}x{width}, {cols:?}) rows={rows} idx={index}: {actual} vs {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn active_backend_matches_scalar_across_edge_shapes_and_col_slices() {
+        let edge_rows = &[1, 5, 13, 17, 33, 65];
+        for (outputs, width, cols) in [
+            (25, 17, 0..28),
+            (36, 129, 4..36),
+            (68, 260, 16..68),
+            (12, 1, 0..12),
+        ] {
+            assert_active_matches_scalar(DType::F32, (outputs, width), cols, edge_rows);
+        }
+        let quant_rows = &[1, 5, 13, 17, 33, 64];
+        for (dtype, outputs, width, cols, rows) in [
+            (DType::Q7b32, 25, 160, 4..28, quant_rows.as_slice()),
+            (DType::Q4b32, 68, 384, 16..68, quant_rows.as_slice()),
+            (DType::T2b128, 36, 384, 8..36, quant_rows.as_slice()),
+            (DType::Q7b32, 20, 4224, 4..20, &[13][..]),
+            (DType::Q4b32, 20, 4224, 4..20, &[13][..]),
+            (DType::T2b128, 20, 4224, 4..20, &[13][..]),
+        ] {
+            assert_active_matches_scalar(dtype, (outputs, width), cols, rows);
+        }
     }
 
     #[test]

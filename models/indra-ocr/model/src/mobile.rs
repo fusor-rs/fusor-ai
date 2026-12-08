@@ -6,7 +6,6 @@
 
 use bundle::{Load, Store};
 use kernels::conv::{self, Conv2d, Depthwise2d, DepthwiseShape, Grid};
-use kernels::ops::hard_swish;
 use team::SharedBuf;
 
 use crate::Error;
@@ -101,25 +100,22 @@ impl Unit {
         inner: &[SharedBuf; 2],
         into: &'out SharedBuf,
     ) -> Plane<'out> {
-        let activated = |_: usize, _: usize, value: f32| hard_swish(value);
         match self {
             Unit::Down {
                 depthwise,
                 pointwise,
             } => {
-                let thin = layers.depthwise(depthwise, input, &inner[0], activated);
-                layers.conv(pointwise, thin, into, activated)
+                let thin = layers.depthwise_hard_swish(depthwise, input, &inner[0]);
+                layers.conv_hard_swish(pointwise, thin, into)
             }
             Unit::Residual {
                 expand,
                 depthwise,
                 project,
             } => {
-                let wide = layers.conv(expand, input, &inner[0], activated);
-                let wide = layers.depthwise(depthwise, wide, &inner[1], activated);
-                layers.conv(project, wide, into, |pixel, channel, value| {
-                    value + input.at(pixel, channel)
-                })
+                let wide = layers.conv_hard_swish(expand, input, &inner[0]);
+                let wide = layers.depthwise_hard_swish(depthwise, wide, &inner[1]);
+                layers.conv_add(project, wide, input, into)
             }
         }
     }

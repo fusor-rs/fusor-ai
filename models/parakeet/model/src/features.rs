@@ -86,6 +86,10 @@ impl Frontend {
     }
 
     fn log_mel(&self, spectrum: &[Complex<f32>], row: &mut [f32]) {
+        let mut power = [0.0f32; BINS];
+        for (slot, bin) in power.iter_mut().zip(spectrum) {
+            *slot = bin.norm_sqr();
+        }
         let filters = self
             .filters
             .as_chunks::<BINS>()
@@ -93,10 +97,8 @@ impl Frontend {
             .iter()
             .zip(&self.supports);
         for (energy, (filter, support)) in row.iter_mut().zip(filters) {
-            let bins = spectrum[support.clone()]
-                .iter()
-                .zip(&filter[support.clone()]);
-            let mel: f32 = bins.map(|(bin, weight)| bin.norm_sqr() * weight).sum();
+            let bins = power[support.clone()].iter().zip(&filter[support.clone()]);
+            let mel: f32 = bins.map(|(level, weight)| level * weight).sum();
             *energy = (mel + LOG_GUARD).ln();
         }
     }
@@ -129,20 +131,25 @@ fn emphasized(pcm: &[f32]) -> Vec<f32> {
 
 /// Each mel bin minus its mean over the frames, over its unbiased standard deviation.
 fn normalize(features: &mut [f32], frames: usize) {
-    for mel in 0..MELS {
-        let values = || {
-            features
-                .iter()
-                .skip(mel)
-                .step_by(MELS)
-                .map(|&value| f64::from(value))
-        };
-        let mean = values().sum::<f64>() / frames as f64;
-        let variance = values().map(|value| (value - mean).powi(2)).sum::<f64>();
-        let deviation = (variance / (frames - 1) as f64).sqrt() as f32;
-        let mean = mean as f32;
-        for value in features.iter_mut().skip(mel).step_by(MELS) {
-            *value = (*value - mean) / (deviation + DEVIATION_GUARD);
+    let mut sums = [0.0f64; MELS];
+    for row in features.as_chunks::<MELS>().0 {
+        for (sum, &value) in sums.iter_mut().zip(row) {
+            *sum += f64::from(value);
+        }
+    }
+    let means = sums.map(|sum| sum / frames as f64);
+    let mut variances = [0.0f64; MELS];
+    for row in features.as_chunks::<MELS>().0 {
+        for ((variance, &value), &mean) in variances.iter_mut().zip(row).zip(&means) {
+            *variance += (f64::from(value) - mean).powi(2);
+        }
+    }
+    let mean_f32 = means.map(|mean| mean as f32);
+    let scale = (frames - 1) as f64;
+    let denominators = variances.map(|var| (var / scale).sqrt() as f32 + DEVIATION_GUARD);
+    for row in features.as_chunks_mut::<MELS>().0 {
+        for ((value, &mean), &denom) in row.iter_mut().zip(&mean_f32).zip(&denominators) {
+            *value = (*value - mean) / denom;
         }
     }
 }

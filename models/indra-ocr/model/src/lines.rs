@@ -98,31 +98,41 @@ pub fn to_page(detections: &mut [Detection], scale: f64, page: Size) {
     }
 }
 
+/// Above this logit, `1 / (1 + exp(-logit)) > 0.5` holds in f32 without calling `exp`.
+const SURE_CORE_LOGIT: f32 = 1e-6;
+
+#[inline(always)]
+fn is_core(logit: f32) -> bool {
+    if logit >= SURE_CORE_LOGIT {
+        true
+    } else if logit <= 0.0 || logit.is_nan() {
+        false
+    } else {
+        1.0 / (1.0 + (-logit).exp()) > CORE_THRESHOLD
+    }
+}
+
 /// The lines of the detector's maps (`grid` at stride `OUT_STRIDE`), in input pixels.
 pub fn decode(maps: &[f32], grid: Grid) -> Vec<Detection> {
-    let probabilities: Vec<f32> = maps
-        .as_chunks::<MAPS>()
-        .0
-        .iter()
-        .map(|pixel| 1.0 / (1.0 + (-pixel[0]).exp()))
-        .collect();
-    let mask: Vec<bool> = probabilities
-        .iter()
-        .map(|&probability| probability > CORE_THRESHOLD)
-        .collect();
-    let (labels, regions) = label(&mask, grid.width);
+    let pixels = maps.as_chunks::<MAPS>().0;
+    let (labels, regions) = label(pixels, grid.width);
     let stride = OUT_STRIDE as f32;
     let mut sums = vec![[0.0f64; 3]; regions.len()];
-    for (pixel, &region) in labels.iter().enumerate() {
-        if region == BACKGROUND {
-            continue;
+    for (row, (row_labels, row_maps)) in labels
+        .chunks_exact(grid.width)
+        .zip(pixels.chunks_exact(grid.width))
+        .enumerate()
+    {
+        let center = (row as f32 + 0.5) * stride;
+        for (&region, map) in row_labels.iter().zip(row_maps) {
+            if region == BACKGROUND {
+                continue;
+            }
+            let sum = &mut sums[region as usize - 1];
+            sum[0] += f64::from(center - map[1]);
+            sum[1] += f64::from(center + map[2]);
+            sum[2] += f64::from(1.0 / (1.0 + (-map[0]).exp()));
         }
-        let center = ((pixel / grid.width) as f32 + 0.5) * stride;
-        let map = &maps[pixel * MAPS..(pixel + 1) * MAPS];
-        let sum = &mut sums[region as usize - 1];
-        sum[0] += f64::from(center - map[1]);
-        sum[1] += f64::from(center + map[2]);
-        sum[2] += f64::from(probabilities[pixel]);
     }
     regions
         .iter()
@@ -150,51 +160,69 @@ struct Region {
     area: usize,
 }
 
-/// The 4-connected regions of `mask` (`width` wide): each pixel's region (`BACKGROUND`, or
+/// The 4-connected regions of core pixels (`width` wide): each pixel's region (`BACKGROUND`, or
 /// 1 + its index), numbered in raster order of their first pixel.
-fn label(mask: &[bool], width: usize) -> (Vec<u32>, Vec<Region>) {
+fn label(pixels: &[[f32; MAPS]], width: usize) -> (Vec<u32>, Vec<Region>) {
     let mut parents: Vec<usize> = Vec::new();
-    let mut provisional = vec![usize::MAX; mask.len()];
-    for pixel in (0..mask.len()).filter(|&pixel| mask[pixel]) {
-        let above = (pixel >= width)
-            .then(|| provisional[pixel - width])
-            .filter(|&at| at != usize::MAX);
-        let left = (pixel % width > 0)
-            .then(|| provisional[pixel - 1])
-            .filter(|&at| at != usize::MAX);
-        provisional[pixel] = match (above, left) {
-            (Some(above), Some(left)) => union(&mut parents, above, left),
-            (Some(found), None) | (None, Some(found)) => found,
-            (None, None) => {
-                parents.push(parents.len());
-                parents.len() - 1
+    let mut provisional = vec![usize::MAX; pixels.len()];
+    for (row, map_row) in pixels.chunks_exact(width).enumerate() {
+        let base = row * width;
+        for (column, map) in map_row.iter().enumerate() {
+            if !is_core(map[0]) {
+                continue;
             }
-        };
+            let pixel = base + column;
+            let above = (row > 0)
+                .then(|| provisional[pixel - width])
+                .filter(|&at| at != usize::MAX);
+            let left = (column > 0)
+                .then(|| provisional[pixel - 1])
+                .filter(|&at| at != usize::MAX);
+            provisional[pixel] = assign(&mut parents, above, left);
+        }
     }
+    resolve(&mut parents, &provisional, width)
+}
+
+fn assign(parents: &mut Vec<usize>, above: Option<usize>, left: Option<usize>) -> usize {
+    match (above, left) {
+        (Some(above), Some(left)) => union(parents, above, left),
+        (Some(found), None) | (None, Some(found)) => found,
+        (None, None) => {
+            parents.push(parents.len());
+            parents.len() - 1
+        }
+    }
+}
+
+fn resolve(parents: &mut [usize], provisional: &[usize], width: usize) -> (Vec<u32>, Vec<Region>) {
     let mut numbers = vec![BACKGROUND; parents.len()];
     let mut regions: Vec<Region> = Vec::new();
-    let mut labels = vec![BACKGROUND; mask.len()];
-    for (pixel, &at) in provisional
-        .iter()
-        .enumerate()
-        .filter(|&(_, &at)| at != usize::MAX)
+    let mut labels = vec![BACKGROUND; provisional.len()];
+    for (prov_row, label_row) in provisional
+        .chunks_exact(width)
+        .zip(labels.chunks_exact_mut(width))
     {
-        let root = find(&mut parents, at);
-        if numbers[root] == BACKGROUND {
-            regions.push(Region {
-                left: pixel % width,
-                width: 0,
-                area: 0,
-            });
-            numbers[root] = regions.len() as u32;
+        for (column, (&at, slot)) in prov_row.iter().zip(label_row.iter_mut()).enumerate() {
+            if at == usize::MAX {
+                continue;
+            }
+            let root = find(parents, at);
+            if numbers[root] == BACKGROUND {
+                regions.push(Region {
+                    left: column,
+                    width: 0,
+                    area: 0,
+                });
+                numbers[root] = regions.len() as u32;
+            }
+            let region = &mut regions[numbers[root] as usize - 1];
+            let right = (region.left + region.width).max(column + 1);
+            region.left = region.left.min(column);
+            region.width = right - region.left;
+            region.area += 1;
+            *slot = numbers[root];
         }
-        let region = &mut regions[numbers[root] as usize - 1];
-        let column = pixel % width;
-        let right = (region.left + region.width).max(column + 1);
-        region.left = region.left.min(column);
-        region.width = right - region.left;
-        region.area += 1;
-        labels[pixel] = numbers[root];
     }
     (labels, regions)
 }

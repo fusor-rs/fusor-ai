@@ -112,14 +112,17 @@ impl Scratch {
             *sum /= keys as f32;
         }
         self.keys.reset(padded(head_dim));
+        self.keys.extend(keys);
         self.row.clear();
         self.row.resize(padded(head_dim), 0.0);
-        for key in first..first + keys {
+        for (index, key) in (first..first + keys).enumerate() {
             let row = call.key.head(key, head, head_dim);
             for ((slot, value), mean) in self.row.iter_mut().zip(row).zip(&self.mean) {
                 *slot = value - mean;
             }
-            self.keys.push(&self.row);
+            for (block, values) in self.row.as_chunks::<BLOCK>().0.iter().enumerate() {
+                self.keys.set_block(index, block, values);
+            }
         }
         self.values.reset(padded(keys));
         self.values.extend(head_dim);
@@ -196,19 +199,21 @@ impl Scratch {
         });
         sums.clear();
         let rows = scores.chunks_exact_mut(columns);
-        sums.extend(rows.map(|row| call.exponentials.apply(&mut row[..call.keys])));
+        sums.extend(rows.map(|row| 1.0 / call.exponentials.apply(&mut row[..call.keys])));
         let values_matrix = values.matrix();
         let input = quant.input(&values_matrix, scores);
         let stride = call.heads * head_dim;
+        let head_offset = head * head_dim;
+        let inv_sums = sums.as_slice();
         matmul(
             &values_matrix,
             &input,
             0..head_dim,
-            |row, channel, values| {
-                let at = (first + row) * stride + head * head_dim + channel;
-                for (output, value) in out.part(at..at + QUAD).iter_mut().zip(values) {
-                    *output = value / sums[row];
-                }
+            move |row, channel, values| {
+                let inv_sum = inv_sums[row];
+                let at = (first + row) * stride + head_offset + channel;
+                let scaled = values.map(|value| value * inv_sum);
+                out.part(at..at + QUAD).copy_from_slice(&scaled);
             },
         );
     }

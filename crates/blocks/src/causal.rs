@@ -9,7 +9,7 @@
 
 use std::ops::Range;
 
-use kernels::{COLUMN_ALIGN, Linear, QuantizedRows};
+use kernels::{COLUMN_ALIGN, Input, Linear, MatrixStorage, QUAD, QuantizedRows};
 use team::{Ctx, SharedBuf};
 
 /// A causal convolution as one matrix: output row `t` holds `phases` time steps of `outputs`
@@ -41,6 +41,7 @@ impl CausalConv {
 pub(crate) struct Scratch {
     window: Vec<f32>,
     quant: QuantizedRows,
+    band: QuantizedRows,
 }
 
 /// One conv's call: `rows` input rows of `input` after its `history`, the results into `target`
@@ -62,15 +63,85 @@ pub(crate) fn project(
     product: &Product,
     scratch: &mut Scratch,
 ) -> (Range<usize>, Range<usize>) {
-    let conv = product.conv;
+    let matrix = product.linear.matrix();
+    let (mine, cols) = split(ctx, product.rows, matrix.rows);
+    let input = prepare_input(product, &mine, scratch);
+    let row_width = product.conv.row();
     let target = product.target;
-    project_windows(
-        ctx,
-        (product.linear, product.rows),
-        scratch,
-        |row, window| gather(product, row, window),
-        |row, col, value| target.set(row * conv.row() + col, value),
-    )
+    let first = mine.start;
+    if cols.start.is_multiple_of(QUAD) && cols.end.is_multiple_of(QUAD) {
+        product
+            .linear
+            .project_quads(&input, cols.clone(), |row, col, values| {
+                let at = (first + row) * row_width + col;
+                target.part(at..at + QUAD).copy_from_slice(&values);
+            });
+    } else {
+        product
+            .linear
+            .project(&input, cols.clone(), |row, col, value| {
+                target.set((first + row) * row_width + col, value);
+            });
+    }
+    (mine, cols)
+}
+
+fn split(ctx: &Ctx, rows: usize, outputs: usize) -> (Range<usize>, Range<usize>) {
+    let by_columns = rows < outputs && outputs.is_multiple_of(COLUMN_ALIGN);
+    if by_columns {
+        (0..rows, ctx.split(outputs, COLUMN_ALIGN))
+    } else {
+        (ctx.split(rows, 1), 0..outputs)
+    }
+}
+
+/// Prepares `mine`'s windows as `product.linear`'s input: zero-copy when `window == 1`, or
+/// pixel-once quantized band when each input row is whole quantization groups.
+fn prepare_input<'call>(
+    product: &'call Product<'call>,
+    mine: &Range<usize>,
+    scratch: &'call mut Scratch,
+) -> Input<'call> {
+    let conv = product.conv;
+    let matrix = product.linear.matrix();
+    if conv.window == 1 {
+        let span = mine.start * conv.inputs..mine.end * conv.inputs;
+        return scratch.quant.input(&matrix, &product.input.read()[span]);
+    }
+    if let MatrixStorage::Quant { format, .. } = matrix.storage
+        && !mine.is_empty()
+        && conv.inputs.is_multiple_of(format.group())
+    {
+        return quantize_band(product, mine, format, scratch);
+    }
+    scratch.window.resize(mine.len() * matrix.cols, 0.0);
+    for (row, window) in mine
+        .clone()
+        .zip(scratch.window.chunks_exact_mut(matrix.cols))
+    {
+        gather(product, row, window);
+    }
+    scratch.quant.input(&matrix, &scratch.window)
+}
+
+fn quantize_band<'call>(
+    product: &'call Product<'call>,
+    mine: &Range<usize>,
+    format: kernels::QuantFormat,
+    scratch: &'call mut Scratch,
+) -> Input<'call> {
+    let conv = product.conv;
+    let kept = conv.kept();
+    let first = mine.start;
+    let end = mine.end + kept;
+    let hist = &product.history.read()[first.min(kept) * conv.inputs..end.min(kept) * conv.inputs];
+    let fresh = &product.input.read()
+        [first.saturating_sub(kept) * conv.inputs..end.saturating_sub(kept) * conv.inputs];
+    let band = scratch.band.quantize(format, [hist, fresh].into_iter());
+    let taps = mine
+        .clone()
+        .flat_map(|row| (0..conv.window).map(move |tap| Some(row + tap * conv.dilation - first)));
+    Input::Quant(scratch.quant.gather(&band, conv.inputs, taps))
 }
 
 /// The product of `linear` over `rows` windows (`gather(row, window)` fills a row's), this
@@ -84,12 +155,7 @@ pub(crate) fn project_windows(
     store: impl Fn(usize, usize, f32),
 ) -> (Range<usize>, Range<usize>) {
     let matrix = linear.matrix();
-    let by_columns = rows < matrix.rows && matrix.rows.is_multiple_of(COLUMN_ALIGN);
-    let (mine, cols) = if by_columns {
-        (0..rows, ctx.split(matrix.rows, COLUMN_ALIGN))
-    } else {
-        (ctx.split(rows, 1), 0..matrix.rows)
-    };
+    let (mine, cols) = split(ctx, rows, matrix.rows);
     scratch.window.resize(mine.len() * matrix.cols, 0.0);
     for (row, window) in mine
         .clone()

@@ -33,8 +33,10 @@ use std::ops::Range;
 use team::Ctx;
 
 use crate::Error;
+use crate::arch::{Active, Backend, DOTS, DepthwiseKernel};
 use crate::linear::{COLUMN_ALIGN, Linear};
 use crate::matmul::{Input, Quantized, QuantizedRows};
+use crate::quant::QUAD;
 use crate::tensor::{Matrix, MatrixStorage, Table, Vector};
 
 /// Rows a thread gathers and quantizes at a time: its working set.
@@ -195,26 +197,107 @@ impl Depthwise2d {
     ) {
         let channels = self.channels();
         let output = self.output_grid(grid);
-        let [height, width] = self.window;
-        out.resize(channels, 0.0);
-        for pixel in ctx.split(output.pixels(), 1) {
+        let share = ctx.split(output.pixels(), 1);
+        if share.is_empty() {
+            return;
+        }
+        let [win_h, win_w] = self.window;
+        let tap_offsets: Vec<usize> = (0..win_h)
+            .flat_map(|dy| (0..win_w).map(move |dx| (dy * grid.width + dx) * channels))
+            .collect();
+        let kernel = DepthwiseKernel {
+            bias: &self.bias,
+            taps: &self.taps,
+            offsets: &tap_offsets,
+        };
+        out.resize(DOTS * channels, 0.0);
+        let mut pixel = share.start;
+        while pixel < share.end {
             let image = pixel / output.area();
-            let (row, column) = (pixel / output.width % output.height, pixel % output.width);
-            out.copy_from_slice(&self.bias);
-            for tap in 0..height * width {
-                let y = (row * self.stride + tap / width).checked_sub(height / 2);
-                let x = (column * self.stride + tap % width).checked_sub(width / 2);
-                let Some((y, x)) = y.zip(x).filter(|&(y, x)| y < grid.height && x < grid.width)
-                else {
+            let in_image = pixel % output.area();
+            let (row, col) = (in_image / output.width, in_image % output.width);
+            let row_end = (pixel + output.width - col).min(share.end);
+            self.forward_row(
+                (input, grid),
+                kernel,
+                (image, row, col, pixel..row_end),
+                (out, &mut store),
+            );
+            pixel = row_end;
+        }
+    }
+
+    fn forward_row(
+        &self,
+        (input, grid): (&[f32], Grid),
+        kernel: DepthwiseKernel<'_>,
+        (image, row, mut col, mut pixels): (usize, usize, usize, Range<usize>),
+        (out, store): (&mut [f32], &mut impl FnMut(usize, &[f32])),
+    ) {
+        let channels = self.channels();
+        let [win_h, win_w] = self.window;
+        let (pad_y, pad_x) = (win_h / 2, win_w / 2);
+        let y_base = row * self.stride;
+        let row_inside = y_base >= pad_y && y_base + win_h - pad_y <= grid.height;
+        let in_area = grid.area() * channels;
+        let pixel_stride = self.stride * channels;
+        while pixels.start < pixels.end {
+            let x_base = col * self.stride;
+            let quad_inside = row_inside
+                && pixels.start + DOTS <= pixels.end
+                && x_base >= pad_x
+                && x_base + (DOTS - 1) * self.stride + win_w - pad_x <= grid.width;
+            if quad_inside {
+                let top_left =
+                    image * in_area + ((y_base - pad_y) * grid.width + (x_base - pad_x)) * channels;
+                Active::depthwise_quad(kernel, &input[top_left..], pixel_stride, out);
+                for offset in 0..DOTS {
+                    store(
+                        pixels.start + offset,
+                        &out[offset * channels..(offset + 1) * channels],
+                    );
+                }
+                pixels.start += DOTS;
+                col += DOTS;
+            } else {
+                self.forward_pixel((input, grid), (image, row, col), &mut out[..channels]);
+                store(pixels.start, &out[..channels]);
+                pixels.start += 1;
+                col += 1;
+            }
+        }
+    }
+
+    fn forward_pixel(
+        &self,
+        (input, grid): (&[f32], Grid),
+        (image, row, col): (usize, usize, usize),
+        out: &mut [f32],
+    ) {
+        let channels = self.channels();
+        let [win_h, win_w] = self.window;
+        let (pad_y, pad_x) = (win_h / 2, win_w / 2);
+        out.copy_from_slice(&self.bias);
+        for dy in 0..win_h {
+            let Some(y) = (row * self.stride + dy).checked_sub(pad_y) else {
+                continue;
+            };
+            if y >= grid.height {
+                continue;
+            }
+            let row_base = (image * grid.height + y) * grid.width;
+            for dx in 0..win_w {
+                let Some(x) = (col * self.stride + dx).checked_sub(pad_x) else {
                     continue;
                 };
-                let at = ((image * grid.height + y) * grid.width + x) * channels;
-                let weights = &self.taps[tap * channels..(tap + 1) * channels];
-                for ((out, value), weight) in out.iter_mut().zip(&input[at..]).zip(weights) {
-                    *out += value * weight;
+                if x >= grid.width {
+                    continue;
                 }
+                let tap = dy * win_w + dx;
+                let at = (row_base + x) * channels;
+                let weights = &self.taps[tap * channels..(tap + 1) * channels];
+                Active::mul_add_f32(out, &input[at..at + channels], weights);
             }
-            store(pixel, out);
         }
     }
 }
@@ -433,6 +516,24 @@ impl Conv2d {
         project_chunks(ctx, &self.linear, (&source, rows), patches, store);
     }
 
+    /// `store(pixel, first, values)` for quads of output channels (`outputs()` a multiple of
+    /// `QUAD`), avoiding the per-value adapter overhead of `forward`.
+    pub fn forward_quads(
+        &self,
+        ctx: &Ctx,
+        (input, grid): (&[f32], Grid),
+        patches: &mut Patches,
+        store: impl FnMut(usize, usize, [f32; QUAD]),
+    ) {
+        let rows = self.output_grid(grid).pixels();
+        let source = if self.kernel == 1 && self.stride == 1 {
+            Rows::Dense(&input[..rows * self.inputs()])
+        } else {
+            self.windows((input, grid), 1)
+        };
+        project_chunks_quads(ctx, &self.linear, (&source, rows), patches, store);
+    }
+
     /// `forward` over `input` upsampled to twice its height and width, each pixel repeated
     /// (nearest); the output's grid is `output_grid` of that doubled grid.
     pub fn forward_upsampled(
@@ -445,6 +546,20 @@ impl Conv2d {
         let source = self.windows((input, grid), UPSAMPLING);
         let rows = self.output_grid(grid.doubled()).pixels();
         project_chunks(ctx, &self.linear, (&source, rows), patches, store);
+    }
+
+    /// `forward_upsampled` storing whole quads of output channels (`outputs()` a multiple of
+    /// `QUAD`).
+    pub fn forward_upsampled_quads(
+        &self,
+        ctx: &Ctx,
+        (input, grid): (&[f32], Grid),
+        patches: &mut Patches,
+        store: impl FnMut(usize, usize, [f32; QUAD]),
+    ) {
+        let source = self.windows((input, grid), UPSAMPLING);
+        let rows = self.output_grid(grid.doubled()).pixels();
+        project_chunks_quads(ctx, &self.linear, (&source, rows), patches, store);
     }
 
     /// The windows over `input`, rows of `grid` repeated `scale` times along both axes.
@@ -731,12 +846,26 @@ pub fn project_rows(
     project_chunks(ctx, linear, (&source, rows), patches, store);
 }
 
-fn project_chunks(
+/// `project_rows` storing whole quads of output columns (`linear.matrix().rows` a multiple of
+/// `QUAD`).
+pub fn project_rows_quads(
+    ctx: &Ctx,
+    linear: &Linear,
+    (input, rows): (&[f32], usize),
+    patches: &mut Patches,
+    store: impl FnMut(usize, usize, [f32; QUAD]),
+) {
+    let width = linear.matrix().cols;
+    let source = Rows::Dense(&input[..rows * width]);
+    project_chunks_quads(ctx, linear, (&source, rows), patches, store);
+}
+
+fn for_each_chunk(
     ctx: &Ctx,
     linear: &Linear,
     (source, rows): (&Rows, usize),
     patches: &mut Patches,
-    mut store: impl FnMut(usize, usize, f32),
+    mut run: impl FnMut(&Input, usize, Range<usize>),
 ) {
     let matrix = linear.matrix();
     let outputs = matrix.rows;
@@ -758,10 +887,52 @@ fn project_chunks(
             Some(band) => band.chunk(chunk, quant),
             None => quant.input(&matrix, source.chunk(matrix.cols, chunk, gathered)),
         };
-        linear.project(&input, cols.clone(), |row, col, value| {
-            store(start + row, col, value);
-        });
+        run(&input, start, cols.clone());
     }
+}
+
+fn project_chunks_quads(
+    ctx: &Ctx,
+    linear: &Linear,
+    (source, rows): (&Rows, usize),
+    patches: &mut Patches,
+    mut store: impl FnMut(usize, usize, [f32; QUAD]),
+) {
+    assert!(
+        linear.matrix().rows.is_multiple_of(QUAD),
+        "outputs in whole quads"
+    );
+    for_each_chunk(
+        ctx,
+        linear,
+        (source, rows),
+        patches,
+        |input, start, cols| {
+            linear.project_quads(input, cols, |row, first, values| {
+                store(start + row, first, values);
+            });
+        },
+    );
+}
+
+fn project_chunks(
+    ctx: &Ctx,
+    linear: &Linear,
+    (source, rows): (&Rows, usize),
+    patches: &mut Patches,
+    mut store: impl FnMut(usize, usize, f32),
+) {
+    for_each_chunk(
+        ctx,
+        linear,
+        (source, rows),
+        patches,
+        |input, start, cols| {
+            linear.project(input, cols, |row, col, value| {
+                store(start + row, col, value);
+            });
+        },
+    );
 }
 
 #[cfg(test)]

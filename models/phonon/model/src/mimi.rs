@@ -17,6 +17,8 @@ pub(crate) struct MimiState {
     decoder: seanet::State,
     /// The previous frame's projected latent (zeros before the first).
     previous: Vec<f32>,
+    projected: Vec<f32>,
+    quant: QuantizedRows,
     /// The next 200 Hz position.
     position: usize,
 }
@@ -28,6 +30,8 @@ impl MimiState {
             buffers: MIMI_TRANSFORMER_SHAPE.buffers(UPSAMPLE, threads),
             decoder: seanet::State::new(&mimi.decoder, UPSAMPLE, threads),
             previous: vec![0.0; HIDDEN],
+            projected: vec![0.0; HIDDEN],
+            quant: QuantizedRows::default(),
             position: 0,
         }
     }
@@ -73,17 +77,16 @@ impl Mimi {
     /// The transformer's input rows for one frame: `UPSAMPLE` positions of
     /// `kernel[c][j] · q[c] + kernel[c][UPSAMPLE + j] · previous[c]`.
     fn upsample(&self, state: &mut MimiState, latent: &[f32; LATENT]) {
-        let mut projected = vec![0.0; HIDDEN];
         self.latent
-            .apply(latent, &mut QuantizedRows::default(), &mut projected);
+            .apply(latent, &mut state.quant, &mut state.projected);
         let rows = &mut state.buffers.hidden.get_mut()[..UPSAMPLE * HIDDEN];
         let kernel = self.upsample.as_chunks::<{ 2 * UPSAMPLE }>().0;
         for (channel, taps) in kernel.iter().enumerate() {
             for (j, row) in rows.as_chunks_mut::<HIDDEN>().0.iter_mut().enumerate() {
-                row[channel] =
-                    taps[j] * projected[channel] + taps[UPSAMPLE + j] * state.previous[channel];
+                row[channel] = taps[j] * state.projected[channel]
+                    + taps[UPSAMPLE + j] * state.previous[channel];
             }
         }
-        state.previous = projected;
+        std::mem::swap(&mut state.previous, &mut state.projected);
     }
 }

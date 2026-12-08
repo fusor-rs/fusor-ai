@@ -30,6 +30,8 @@ pub(crate) struct LmState {
     flow: adaln_mlp::Buffers,
     /// `t`, the final norm of the step's hidden state, per thread.
     normed: PerThread<Vec<f32>>,
+    input_quant: QuantizedRows,
+    eos_quant: PerThread<QuantizedRows>,
     eos_logit: SharedBuf,
     /// The position of the next step.
     position: usize,
@@ -43,6 +45,8 @@ impl LmState {
             buffers: FLOW_LM_SHAPE.buffers(PROMPT_ROWS, threads),
             flow: adaln_mlp::Buffers::new(&lm.flow, threads),
             normed: PerThread::new(threads, || vec![0.0; HIDDEN]),
+            input_quant: QuantizedRows::default(),
+            eos_quant: PerThread::new(threads, QuantizedRows::default),
             eos_logit: SharedBuf::new(1),
             position: 0,
         }
@@ -85,8 +89,7 @@ impl FlowLm {
         noise: &[f32],
     ) -> FlowStep {
         let hidden = &mut state.buffers.hidden.get_mut()[..HIDDEN];
-        self.input
-            .apply(input, &mut QuantizedRows::default(), hidden);
+        self.input.apply(input, &mut state.input_quant, hidden);
         let span = Span {
             rows: 1,
             first: state.position,
@@ -101,7 +104,7 @@ impl FlowLm {
             self.norm.apply(hidden, OUT_NORM_EPS, normed);
             if ctx.is_first() {
                 let mut logit = [0.0];
-                let quant = &mut QuantizedRows::default();
+                let quant = state.eos_quant.get(ctx);
                 self.eos.apply(normed, quant, &mut logit);
                 state.eos_logit.set(0, logit[0]);
             }

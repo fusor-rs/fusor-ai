@@ -9,9 +9,7 @@ pub fn rms_norm(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
     for (row, out_row) in x.chunks_exact(dim).zip(out.chunks_exact_mut(dim)) {
         let mean = dot_f32(row, row) / dim as f32;
         let inverse = 1.0 / (mean + eps).sqrt();
-        for ((output, value), scale) in out_row.iter_mut().zip(row).zip(weight) {
-            *output = value * inverse * scale;
-        }
+        Active::scale_mul_f32(row, weight, inverse, out_row);
     }
 }
 
@@ -35,10 +33,7 @@ pub fn layer_norm(x: &[f32], weight: &[f32], bias: &[f32], eps: f32, out: &mut [
         let rows = rows.chunks_exact(dim).zip(out_rows.chunks_exact_mut(dim));
         for ((row, out_row), (mean, variance)) in rows.zip(statistics) {
             let inverse = 1.0 / (variance + eps).sqrt();
-            let affine = weight.iter().zip(bias);
-            for ((output, value), (scale, shift)) in out_row.iter_mut().zip(row).zip(affine) {
-                *output = (value - mean) * inverse * scale + shift;
-            }
+            Active::affine_norm_f32(row, (mean, inverse), (weight, bias), out_row);
         }
     }
 }
@@ -77,81 +72,118 @@ pub fn rope_inv_freq(base: f32, head_dim: usize) -> Vec<f32> {
 pub fn rope_half(head: &mut [f32], cos: &[f32], sin: &[f32]) {
     let half = head.len() / 2;
     let (first, second) = head.split_at_mut(half);
-    for i in 0..half {
-        let (x, y) = (first[i], second[i]);
-        first[i] = x * cos[i] - y * sin[i];
-        second[i] = y * cos[i] + x * sin[i];
-    }
+    Active::rope_half(first, second, &cos[..half], &sin[..half]);
 }
 
 /// Interleaved rotation (x-transformers): element `2i` pairs with `2i + 1`, both rotated by
 /// angle `i`.
 pub fn rope_interleaved(head: &mut [f32], cos: &[f32], sin: &[f32]) {
-    for (i, pair) in head.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-        let (x, y) = (pair[0], pair[1]);
-        pair[0] = x * cos[i] - y * sin[i];
-        pair[1] = y * cos[i] + x * sin[i];
+    let pairs = head.len() / 2;
+    Active::rope_interleaved(&mut head[..pairs * 2], &cos[..pairs], &sin[..pairs]);
+}
+
+/// `left · right + addend`: fused on aarch64 and wasm relaxed SIMD, unfused elsewhere so
+/// scalar transcendental operations and tails match the active SIMD backend bit for bit.
+#[inline(always)]
+pub(crate) fn fma(left: f32, right: f32, addend: f32) -> f32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        left.mul_add(right, addend)
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "relaxed-simd"))]
+    {
+        use core::arch::wasm32::{f32x4_extract_lane, f32x4_relaxed_madd, f32x4_splat};
+        f32x4_extract_lane::<0>(f32x4_relaxed_madd(
+            f32x4_splat(left),
+            f32x4_splat(right),
+            f32x4_splat(addend),
+        ))
+    }
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "relaxed-simd")
+    )))]
+    {
+        left * right + addend
     }
 }
 
 /// `exp`'s range: clamped outside `[EXP_MIN, EXP_MAX]`; `exp_fast` clamps below at `EXP_MIN` too.
 pub(crate) const EXP_MIN: f32 = -87.0;
 pub(crate) const EXP_MAX: f32 = 88.0;
-/// `ln 2` in two parts, so that `x − n · ln 2` stays exact.
+/// `ln 2` in two parts for non-FMA range reduction (`x − n · ln 2`).
+#[cfg(not(any(
+    target_arch = "aarch64",
+    all(target_arch = "wasm32", target_feature = "relaxed-simd")
+)))]
 pub(crate) const LN2_HIGH: f32 = 0.693_359_4;
+#[cfg(not(any(
+    target_arch = "aarch64",
+    all(target_arch = "wasm32", target_feature = "relaxed-simd")
+)))]
 pub(crate) const LN2_LOW: f32 = -2.121_944_4e-4;
-/// Cephes `expf`'s polynomial on `|r| ≤ ln 2 / 2`, highest degree first; `r² · p(r) + r + 1`
-/// completes it.
-pub(crate) const EXP_POLYNOMIAL: [f32; 6] = [
-    1.987_569_1e-4,
-    1.398_199_9e-3,
-    8.333_452e-3,
-    4.166_579_6e-2,
-    0.166_666_66,
+/// Degree-6 minimax polynomial of `eʳ` on `|r| ≤ ln 2 / 2` with `c₁ = c₀ = 1`, highest degree
+/// first (the linear and constant `1.0` terms follow in Horner evaluation).
+pub(crate) const EXP_POLYNOMIAL: [f32; 5] = [
+    1.395_048_9e-3,
+    8.368_889e-3,
+    4.166_620_6e-2,
+    0.166_665_18,
     0.5,
 ];
 /// f32's exponent bias.
 pub(crate) const EXP_BIAS: i32 = 127;
 
-/// `eˣ` within about 2 ulp for `x ∈ [EXP_MIN, EXP_MAX]` (clamped outside), branch-free so that
-/// loops over it vectorize: `2ⁿ · p(r)` with `n = round(x / ln 2)` and a degree-6 polynomial on
-/// `|r| ≤ ln 2 / 2` (Cephes `expf` coefficients). The backends' `exp_sweep` is the same
-/// arithmetic on four lanes.
+#[inline(always)]
+fn exp_remainder(x: f32, exponent: f32) -> f32 {
+    #[cfg(any(
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "relaxed-simd")
+    ))]
+    {
+        fma(-exponent, std::f32::consts::LN_2, x)
+    }
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "relaxed-simd")
+    )))]
+    {
+        x - exponent * LN2_HIGH - exponent * LN2_LOW
+    }
+}
+
+/// `eˣ` within 1–2 ulp for `x ∈ [EXP_MIN, EXP_MAX]` (clamped outside), branch-free:
+/// `2ⁿ · p(r)` with `n = round(x / ln 2)` and a degree-6 minimax polynomial on `|r| ≤ ln 2 / 2`.
+/// The backends' `exp_sweep` runs the exact same arithmetic on four lanes.
 #[inline(always)]
 pub fn exp(x: f32) -> f32 {
     let x = x.clamp(EXP_MIN, EXP_MAX);
     let exponent = (x * std::f32::consts::LOG2_E).round_ties_even();
-    let remainder = x - exponent * LN2_HIGH - exponent * LN2_LOW;
+    let remainder = exp_remainder(x, exponent);
     let mut poly = EXP_POLYNOMIAL[0];
-    for coefficient in &EXP_POLYNOMIAL[1..] {
-        poly = poly * remainder + coefficient;
+    for &coefficient in &EXP_POLYNOMIAL[1..] {
+        poly = fma(poly, remainder, coefficient);
     }
-    let poly = poly * remainder * remainder + remainder + 1.0;
+    poly = fma(poly, remainder, 1.0);
+    poly = fma(poly, remainder, 1.0);
     poly * f32::from_bits(((exponent as i32 + EXP_BIAS) << 23) as u32)
 }
 
-/// `exp_fast`'s Taylor polynomial of `eʳ`, degree 4, highest first; the last two are the linear
-/// and constant terms.
-pub(crate) const EXP_TAYLOR: [f32; 5] = [1.0 / 24.0, 1.0 / 6.0, 0.5, 1.0, 1.0];
+/// `exp_fast`'s degree-4 minimax polynomial of `eʳ` on `|r| ≤ ln 2 / 2`, highest first.
+pub(crate) const EXP_TAYLOR: [f32; 5] =
+    [4.195_948_7e-2, 0.167_921_6, 0.499_983_67, 0.999_962_3, 1.0];
 
-/// `eˣ` for `x ≤ 0` within 6e-5 relative (measured in the kernel harness), a hundred times under
-/// the 1/127 step of the int8 probabilities it feeds: `2ⁿ · p(r)` with `n = round(x / ln 2)`,
-/// `r = x − n · ln 2` in one fused operation, and `p` a degree-4 Taylor polynomial evaluated
-/// with fused multiply-adds. The backends' `exp_sweep_fast` is the same arithmetic on four lanes,
-/// its multiply-adds fused where the target fuses them (NEON, relaxed SIMD, the scalar
-/// `mul_add`); SIMD128 multiplies then adds. Both are within the 6e-5 bound.
-///
-/// On x86-64 the scalar `mul_add` and `round_ties_even` are library calls, so the scalar
-/// backend's fast sweep is slow there.
+/// `eˣ` for `x ≤ 0` within 5e-6 relative, over a thousand times under the 1/127 step of the
+/// int8 probabilities it feeds: `2ⁿ · p(r)` with `n = round(x / ln 2)`, `r = x − n · ln 2`,
+/// and `p` a degree-4 minimax polynomial. Matches the backends' `exp_sweep_fast` bit for bit.
 #[inline(always)]
 pub(crate) fn exp_fast(x: f32) -> f32 {
-    // No upper clamp: its callers subtract the row's maximum first.
     let x = x.max(EXP_MIN);
     let exponent = (x * std::f32::consts::LOG2_E).round_ties_even();
-    let remainder = (-exponent).mul_add(std::f32::consts::LN_2, x);
+    let remainder = fma(-exponent, std::f32::consts::LN_2, x);
     let mut poly = EXP_TAYLOR[0];
-    for coefficient in &EXP_TAYLOR[1..] {
-        poly = poly.mul_add(remainder, *coefficient);
+    for &coefficient in &EXP_TAYLOR[1..] {
+        poly = fma(poly, remainder, coefficient);
     }
     poly * f32::from_bits(((exponent as i32 + EXP_BIAS) << 23) as u32)
 }
@@ -198,7 +230,7 @@ pub(crate) const GELU_TANH_CUBIC: f32 = 0.044_715;
 /// (`0.5 · (1 + tanh u) = σ(2u)`).
 #[inline(always)]
 pub fn gelu_tanh(x: f32) -> f32 {
-    let inner = GELU_TANH_SCALE * (x + GELU_TANH_CUBIC * x * x * x);
+    let inner = GELU_TANH_SCALE * fma(GELU_TANH_CUBIC * x * x, x, x);
     x / (1.0 + exp(-2.0 * inner))
 }
 
@@ -211,32 +243,39 @@ pub fn gelu_tanh_sweep(values: &mut [f32]) {
     Active::gelu_tanh_sweep(values);
 }
 
+/// Eigen/XLA rational `erf` coefficients on `[−4, 4]`, highest degree first.
+pub(crate) const ERF_LIMIT: f32 = 4.0;
+pub(crate) const ERF_NUMERATOR: [f32; 7] = [
+    -2.726_142_3e-10,
+    2.770_681_4e-8,
+    -2.101_024e-6,
+    -5.692_506_4e-5,
+    -7.349_906_3e-4,
+    -2.954_600_1e-3,
+    -1.609_603_3e-2,
+];
+pub(crate) const ERF_DENOMINATOR: [f32; 5] = [
+    -1.456_607_2e-5,
+    -2.133_740_6e-4,
+    -1.682_827e-3,
+    -7.373_329_2e-3,
+    -1.426_474e-2,
+];
+
 /// `erf(x)` within about 2e-7 absolute, branch-free: the odd rational approximation on
 /// `[−4, 4]` that Eigen and XLA use for f32 (`erf` is ±1 in f32 beyond).
 #[inline(always)]
 pub fn erf(x: f32) -> f32 {
-    const NUMERATOR: [f32; 7] = [
-        -2.726_142_3e-10,
-        2.770_681_4e-8,
-        -2.101_024e-6,
-        -5.692_506_4e-5,
-        -7.349_906_3e-4,
-        -2.954_600_1e-3,
-        -1.609_603_3e-2,
-    ];
-    const DENOMINATOR: [f32; 5] = [
-        -1.456_607_2e-5,
-        -2.133_740_6e-4,
-        -1.682_827e-3,
-        -7.373_329_2e-3,
-        -1.426_474e-2,
-    ];
-    let x = x.clamp(-4.0, 4.0);
+    let x = x.clamp(-ERF_LIMIT, ERF_LIMIT);
     let square = x * x;
-    let numerator = NUMERATOR.iter().fold(0.0, |sum, &term| sum * square + term);
-    let denominator = DENOMINATOR
-        .iter()
-        .fold(0.0, |sum, &term| sum * square + term);
+    let mut numerator = ERF_NUMERATOR[0];
+    for &term in &ERF_NUMERATOR[1..] {
+        numerator = fma(numerator, square, term);
+    }
+    let mut denominator = ERF_DENOMINATOR[0];
+    for &term in &ERF_DENOMINATOR[1..] {
+        denominator = fma(denominator, square, term);
+    }
     x * numerator / denominator
 }
 
@@ -246,11 +285,24 @@ pub fn gelu_erf(x: f32) -> f32 {
     0.5 * x * (1.0 + erf(x * std::f32::consts::FRAC_1_SQRT_2))
 }
 
+/// `gelu_erf` of every value of `values`, in place, each bit for bit the scalar's.
+#[inline(never)]
+pub fn gelu_erf_sweep(values: &mut [f32]) {
+    Active::gelu_erf_sweep(values);
+}
+
+pub(crate) const QUICK_GELU_SHARPNESS: f32 = 1.702;
+
 /// CLIP's GELU approximation, `x · σ(1.702 x)`.
 #[inline(always)]
 pub fn quick_gelu(x: f32) -> f32 {
-    const SHARPNESS: f32 = 1.702;
-    x / (1.0 + exp(-SHARPNESS * x))
+    x / (1.0 + exp(-QUICK_GELU_SHARPNESS * x))
+}
+
+/// `quick_gelu` of every value of `values`, in place, each bit for bit the scalar's.
+#[inline(never)]
+pub fn quick_gelu_sweep(values: &mut [f32]) {
+    Active::quick_gelu_sweep(values);
 }
 
 /// ELU with `α = 1`: `x` for `x > 0`, `eˣ − 1` otherwise.
@@ -260,12 +312,25 @@ pub fn elu(x: f32) -> f32 {
     if x > 0.0 { x } else { negative }
 }
 
+/// `elu` of every value of `values`, in place, each bit for bit the scalar's.
+#[inline(never)]
+pub fn elu_sweep(values: &mut [f32]) {
+    Active::elu_sweep(values);
+}
+
+pub(crate) const HARD_SWISH_SLOPE: f32 = 1.0 / 6.0;
+
 /// HardSwish as ONNX defines it, `x · HardSigmoid(x)` with `HardSigmoid(x) = clamp(x/6 + 1/2,
 /// 0, 1)`.
 #[inline(always)]
 pub fn hard_swish(x: f32) -> f32 {
-    const SLOPE: f32 = 1.0 / 6.0;
-    x * (SLOPE * x + 0.5).clamp(0.0, 1.0)
+    x * fma(HARD_SWISH_SLOPE, x, 0.5).clamp(0.0, 1.0)
+}
+
+/// `hard_swish` of every value of `values`, in place, each bit for bit the scalar's.
+#[inline(never)]
+pub fn hard_swish_sweep(values: &mut [f32]) {
+    Active::hard_swish_sweep(values);
 }
 
 #[inline(always)]
@@ -284,6 +349,22 @@ pub fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + exp(-x))
 }
 
+/// `out[i] = values[i] / (1.0 + exp(-gates[i]))`, bit for bit the scalar's.
+#[inline(never)]
+pub fn glu_f32(values: &[f32], gates: &[f32], out: &mut [f32]) {
+    Active::glu_f32(values, gates, out);
+}
+
+/// `out[i] += input[i] * weight[i]`, fused on aarch64 and wasm relaxed SIMD.
+pub fn mul_add_f32(out: &mut [f32], input: &[f32], weight: &[f32]) {
+    Active::mul_add_f32(out, input, weight);
+}
+
+/// `out[i] += weights[k] · rights[k][i]` for `k` in order, bit for bit the scalar's.
+pub fn axpy_f32_many(out: &mut [f32], weights: [f32; DOTS], rights: [&[f32]; DOTS]) {
+    Active::axpy_f32_many(out, weights, rights);
+}
+
 /// bfloat16 keeps an f32's upper 16 bits.
 const BF16_SHIFT: u32 = 16;
 const BF16_HALF: u32 = 0x7FFF;
@@ -297,12 +378,10 @@ pub fn round_bf16(value: f32) -> f32 {
     f32::from_bits((bits + rounding) & BF16_MASK)
 }
 
-/// `scores` replaced by their softmax, the exponentials summed in their order.
+/// `scores` replaced by their softmax.
 pub fn softmax(scores: &mut [f32]) {
-    let max = Active::maximum(scores);
-    Exponentials::Exact.exponentiate(scores, max);
-    let total: f32 = scores.iter().sum();
-    scores.iter_mut().for_each(|score| *score /= total);
+    let total = Exponentials::Exact.apply(scores);
+    Active::scale_f32(scores, 1.0 / total);
 }
 
 /// Softmax attention of one query over `keys` positions, with `1/√d` scaling. `key_value(j)`
@@ -344,8 +423,9 @@ pub fn weigh<'cache>(scores: &mut [f32], value: impl Fn(usize) -> &'cache [f32],
 #[cfg(test)]
 mod tests {
     use super::{
-        Exponentials, NORM_ROWS, elu, exp, exp_fast, gelu_erf, gelu_tanh, gelu_tanh_sweep,
-        layer_norm, round_bf16, silu, silu_sweep,
+        Exponentials, NORM_ROWS, elu, elu_sweep, exp, exp_fast, gelu_erf, gelu_erf_sweep,
+        gelu_tanh, gelu_tanh_sweep, glu_f32, hard_swish, hard_swish_sweep, layer_norm, quick_gelu,
+        quick_gelu_sweep, rms_norm, rope_half, rope_interleaved, round_bf16, silu, silu_sweep,
     };
     use crate::arch::{Active, Backend, DOTS};
 
@@ -441,6 +521,10 @@ mod tests {
                 gelu_tanh as fn(f32) -> f32,
             ),
             (silu_sweep, silu),
+            (gelu_erf_sweep, gelu_erf),
+            (elu_sweep, elu),
+            (hard_swish_sweep, hard_swish),
+            (quick_gelu_sweep, quick_gelu),
         ];
         for (index, (sweep, scalar)) in sweeps.into_iter().enumerate() {
             let mut values: Vec<f32> = (-2000..=2000).map(|i| i as f32 / 100.0).collect();
@@ -448,6 +532,68 @@ mod tests {
             sweep(&mut values);
             let got: Vec<u32> = values.iter().map(|x| x.to_bits()).collect();
             assert_eq!(got, want, "activation {index}");
+        }
+        let values: Vec<f32> = (-200..=200).map(|i| i as f32 * 0.07).collect();
+        let gates: Vec<f32> = (-200..=200).map(|i| (i as f32 - 30.0) * 0.11).collect();
+        let mut got = vec![0.0; values.len()];
+        glu_f32(&values, &gates, &mut got);
+        for ((&got, &value), &gate) in got.iter().zip(&values).zip(&gates) {
+            assert_eq!(got.to_bits(), (value / (1.0 + exp(-gate))).to_bits());
+        }
+    }
+
+    #[test]
+    fn norm_and_rope_match_scalar_bit_for_bit() {
+        let len = 37;
+        let x: Vec<f32> = (0..len).map(|i| (i as f32 - 18.0) * 0.13).collect();
+        let weight: Vec<f32> = (0..len).map(|i| 0.5 + (i % 7) as f32 * 0.1).collect();
+        let bias: Vec<f32> = (0..len).map(|i| -0.3 + (i % 5) as f32 * 0.15).collect();
+        let mut got_rms = vec![0.0; len];
+        rms_norm(&x, &weight, 1e-5, &mut got_rms);
+        let rms_inv = 1.0 / (Active::dot_f32(&x, &x) / len as f32 + 1e-5).sqrt();
+        for i in 0..len {
+            assert_eq!(got_rms[i].to_bits(), (x[i] * rms_inv * weight[i]).to_bits());
+        }
+        let mut got_ln = vec![0.0; len];
+        layer_norm(&x, &weight, &bias, 1e-5, &mut got_ln);
+        let mean = x.iter().fold(-0.0, |sum, &value| sum + value) / len as f32;
+        let var = x
+            .iter()
+            .fold(-0.0, |sum, &value| sum + (value - mean).powi(2))
+            / len as f32;
+        let ln_inv = 1.0 / (var + 1e-5).sqrt();
+        for i in 0..len {
+            let want = (x[i] - mean) * ln_inv * weight[i] + bias[i];
+            assert_eq!(got_ln[i].to_bits(), want.to_bits());
+        }
+        let head_dim = 38;
+        let base: Vec<f32> = (0..head_dim).map(|i| (i as f32 - 19.0) * 0.11).collect();
+        let cos: Vec<f32> = (0..head_dim / 2).map(|i| (i as f32 * 0.2).cos()).collect();
+        let sin: Vec<f32> = (0..head_dim / 2).map(|i| (i as f32 * 0.2).sin()).collect();
+        let mut got_half = base.clone();
+        rope_half(&mut got_half, &cos, &sin);
+        let half = head_dim / 2;
+        for i in 0..half {
+            assert_eq!(
+                got_half[i].to_bits(),
+                (base[i] * cos[i] - base[i + half] * sin[i]).to_bits()
+            );
+            assert_eq!(
+                got_half[i + half].to_bits(),
+                (base[i + half] * cos[i] + base[i] * sin[i]).to_bits()
+            );
+        }
+        let mut got_inter = base.clone();
+        rope_interleaved(&mut got_inter, &cos, &sin);
+        for i in 0..half {
+            assert_eq!(
+                got_inter[2 * i].to_bits(),
+                (base[2 * i] * cos[i] - base[2 * i + 1] * sin[i]).to_bits()
+            );
+            assert_eq!(
+                got_inter[2 * i + 1].to_bits(),
+                (base[2 * i + 1] * cos[i] + base[2 * i] * sin[i]).to_bits()
+            );
         }
     }
 

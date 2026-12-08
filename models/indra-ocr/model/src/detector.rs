@@ -98,14 +98,14 @@ impl Detector {
                 grid,
                 channels: 1,
             };
-            let stem = layers.conv(&self.stem, input, &stem, activated);
+            let stem = layers.conv_hard_swish(&self.stem, input, &stem);
             let top = self.top_down(&layers, stem, &units, &pyramid);
-            let smooth = layers.depthwise(&self.smooth, top, &head[0], activated);
-            let lateral = layers.conv(&self.stem_lateral, stem, &stem_lateral, activated);
+            let smooth = layers.depthwise_hard_swish(&self.smooth, top, &head[0]);
+            let lateral = layers.conv_hard_swish(&self.stem_lateral, stem, &stem_lateral);
             let joined = join(&layers, smooth, lateral, &joined);
-            let inner = layers.conv(&self.head_in, joined, &head[1], activated);
-            let inner = layers.depthwise(&self.head_depthwise, inner, &head[2], activated);
-            let out = layers.conv(&self.head_out, inner, &head[0], |_, _, value| value);
+            let inner = layers.conv_hard_swish(&self.head_in, joined, &head[1]);
+            let inner = layers.depthwise_hard_swish(&self.head_depthwise, inner, &head[2]);
+            let out = layers.conv_plain(&self.head_out, inner, &head[0]);
             unfold(&layers, out, &maps, half);
         });
         maps.read().to_vec()
@@ -156,10 +156,6 @@ impl Detector {
         }
         coarser.expect("the detector has stages")
     }
-}
-
-fn activated(_: usize, _: usize, value: f32) -> f32 {
-    hard_swish(value)
 }
 
 fn halved(grid: Grid) -> Grid {

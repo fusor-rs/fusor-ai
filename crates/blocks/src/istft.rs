@@ -63,6 +63,7 @@ impl Istft {
             frames: 0,
             sum: Vec::new(),
             envelope: Vec::new(),
+            head: 0,
             base: 0,
         }
     }
@@ -109,7 +110,7 @@ impl Istft {
     }
 }
 
-/// Overlap-add sums and squared-window sums of a stream; index 0 is padded sample `base`.
+/// Overlap-add sums and squared-window sums of a stream; index `head` is padded sample `base`.
 pub struct OverlapAdd {
     window: Vec<f32>,
     hop: usize,
@@ -120,6 +121,7 @@ pub struct OverlapAdd {
     frames: usize,
     sum: Vec<f32>,
     envelope: Vec<f32>,
+    head: usize,
     base: usize,
 }
 
@@ -133,6 +135,7 @@ impl OverlapAdd {
         self.frames = 0;
         self.sum.clear();
         self.envelope.clear();
+        self.head = 0;
         self.base = 0;
     }
 
@@ -142,7 +145,7 @@ impl OverlapAdd {
 
     /// Adds one windowed frame at the next position.
     pub fn add(&mut self, frame: &[f32]) {
-        let start = self.frames * self.hop - self.base;
+        let start = self.head + self.frames * self.hop - self.base;
         let end = start + self.n_fft();
         if self.sum.len() < end {
             self.sum.resize(end, 0.0);
@@ -169,14 +172,28 @@ impl OverlapAdd {
     }
 
     /// Appends padded samples `[base, limit)` past the leading padding, normalized by the
-    /// envelope, and drops them from the buffers.
+    /// envelope, and advances past them (compacting once the dead prefix grows past `4 · n_fft`).
     fn emit(&mut self, limit: usize, out: &mut Vec<f32>) {
         let take = limit - self.base;
         let skip = self.pad.saturating_sub(self.base).min(take);
-        out.extend((skip..take).map(|i| self.sum[i] / self.envelope[i]));
-        self.sum.drain(..take);
-        self.envelope.drain(..take);
+        let from = self.head + skip;
+        let until = self.head + take;
+        out.extend(
+            self.sum[from..until]
+                .iter()
+                .zip(&self.envelope[from..until])
+                .map(|(sum, env)| sum / env),
+        );
+        self.head = until;
         self.base = limit;
+        if self.head >= 4 * self.n_fft() {
+            let kept = self.sum.len() - self.head;
+            self.sum.copy_within(self.head.., 0);
+            self.sum.truncate(kept);
+            self.envelope.copy_within(self.head.., 0);
+            self.envelope.truncate(kept);
+            self.head = 0;
+        }
     }
 }
 

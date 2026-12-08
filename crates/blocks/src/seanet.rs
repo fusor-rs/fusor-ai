@@ -18,7 +18,7 @@ use std::ops::Range;
 
 use bundle::{Load, Store};
 use kernels::Linear;
-use kernels::ops::elu;
+use kernels::ops::elu_sweep;
 use team::{Ctx, PerThread, SharedBuf};
 
 use crate::causal::{self, CausalConv, Product, Scratch};
@@ -213,7 +213,7 @@ fn finish(pass: &Pass, span: Range<usize>) {
             }
         }
     }
-    values.iter_mut().for_each(|value| *value = elu(*value));
+    elu_sweep(values);
 }
 
 impl Shape {
