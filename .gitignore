@@ -4,6 +4,7 @@
 /.cache/
 /models/*/reference/target/
 /tools/kernel-harness/target/
+/benchmarks/suite/target/
 __pycache__/
 node_modules/
 .idea/

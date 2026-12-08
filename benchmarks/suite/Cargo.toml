@@ -1,0 +1,31 @@
+[package]
+name = "fusor-ai-bench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "fusor_ai_bench"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "fusor-bench"
+path = "src/main.rs"
+
+[features]
+default = []
+threads = ["team/threads"]
+compat-v010 = []
+compat-v012 = []
+
+[dependencies]
+kernels = { package = "fusor-ai-kernels", path = "../../crates/kernels" }
+team = { package = "fusor-ai-team", path = "../../crates/team" }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+[workspace]

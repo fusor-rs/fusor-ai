@@ -1,0 +1,394 @@
+{
+  "schema": 1,
+  "version": "v0.1.7",
+  "commit": "e7b1d6f",
+  "date": "2026-12-07",
+  "measured_at": "2026-12-08T15:49:07.310Z",
+  "host": {
+    "cpu": "Apple M4 Pro",
+    "cores": 14,
+    "ram_gb": 24,
+    "os": "darwin-arm64",
+    "rustc": "rustc 1.99.0 (b940084d7 2026-09-28)",
+    "node": "v22.16.0",
+    "v8": "12.4.254.21-node.26"
+  },
+  "cases": {
+    "matmul_f32_prefill": {
+      "label": "F32 prefill (64×1024×1024)",
+      "group": "prefill",
+      "kind": "throughput",
+      "work_units": 67108864,
+      "unit": "GMAC/s"
+    },
+    "matmul_q7_prefill": {
+      "label": "Q7b32 prefill (64×1024×1024)",
+      "group": "prefill",
+      "kind": "throughput",
+      "work_units": 67108864,
+      "unit": "GMAC/s"
+    },
+    "matmul_q4_prefill": {
+      "label": "Q4b32 prefill (64×1024×1024)",
+      "group": "prefill",
+      "kind": "throughput",
+      "work_units": 67108864,
+      "unit": "GMAC/s"
+    },
+    "matmul_t2_prefill": {
+      "label": "T2b128 prefill (64×1024×1024)",
+      "group": "prefill",
+      "kind": "throughput",
+      "work_units": 67108864,
+      "unit": "GMAC/s"
+    },
+    "matmul_q7_decode": {
+      "label": "Q7b32 decode (1×1024×4096)",
+      "group": "decode",
+      "kind": "throughput",
+      "work_units": 4194304,
+      "unit": "GMAC/s"
+    },
+    "matmul_q4_decode": {
+      "label": "Q4b32 decode (1×1024×4096)",
+      "group": "decode",
+      "kind": "throughput",
+      "work_units": 4194304,
+      "unit": "GMAC/s"
+    },
+    "matmul_t2_decode": {
+      "label": "T2b128 decode (1×1024×4096)",
+      "group": "decode",
+      "kind": "throughput",
+      "work_units": 4194304,
+      "unit": "GMAC/s"
+    },
+    "softmax_64k": {
+      "label": "Softmax (65,536 f32)",
+      "group": "ops",
+      "kind": "latency",
+      "work_units": 65536,
+      "unit": "ns/val"
+    },
+    "rms_norm_1024": {
+      "label": "RMSNorm (64×1024 f32)",
+      "group": "ops",
+      "kind": "latency",
+      "work_units": 65536,
+      "unit": "ns/val"
+    },
+    "quantize_q7_64x1024": {
+      "label": "Quantize Q7b32 (64×1024)",
+      "group": "ops",
+      "kind": "latency",
+      "work_units": 65536,
+      "unit": "ns/val"
+    }
+  },
+  "targets": {
+    "native_1t": {
+      "matmul_f32_prefill": {
+        "value": 307.403,
+        "best": 308.366,
+        "median_ms": 0.2183,
+        "spread_pct": 1.45,
+        "iters": 768,
+        "unit": "GMAC/s"
+      },
+      "matmul_q7_prefill": {
+        "value": 277.93,
+        "best": 285.221,
+        "median_ms": 0.2415,
+        "spread_pct": 3.02,
+        "iters": 512,
+        "unit": "GMAC/s"
+      },
+      "matmul_q4_prefill": {
+        "value": 284.254,
+        "best": 288.864,
+        "median_ms": 0.2361,
+        "spread_pct": 3.07,
+        "iters": 512,
+        "unit": "GMAC/s"
+      },
+      "matmul_t2_prefill": {
+        "value": 533.377,
+        "best": 534.362,
+        "median_ms": 0.1258,
+        "spread_pct": 0.19,
+        "iters": 1024,
+        "unit": "GMAC/s"
+      },
+      "matmul_q7_decode": {
+        "value": 53.386,
+        "best": 53.67,
+        "median_ms": 0.0786,
+        "spread_pct": 1.23,
+        "iters": 1536,
+        "unit": "GMAC/s"
+      },
+      "matmul_q4_decode": {
+        "value": 62.285,
+        "best": 62.932,
+        "median_ms": 0.0673,
+        "spread_pct": 2.11,
+        "iters": 2048,
+        "unit": "GMAC/s"
+      },
+      "matmul_t2_decode": {
+        "value": 66.755,
+        "best": 66.813,
+        "median_ms": 0.0628,
+        "spread_pct": 1.49,
+        "iters": 2048,
+        "unit": "GMAC/s"
+      },
+      "softmax_64k": {
+        "value": 0.566,
+        "best": 0.565,
+        "median_ms": 0.0371,
+        "spread_pct": 1.64,
+        "iters": 3328,
+        "unit": "ns/val"
+      },
+      "rms_norm_1024": {
+        "value": 0.414,
+        "best": 0.412,
+        "median_ms": 0.0271,
+        "spread_pct": 1.15,
+        "iters": 8192,
+        "unit": "ns/val"
+      },
+      "quantize_q7_64x1024": {
+        "value": 0.145,
+        "best": 0.144,
+        "median_ms": 0.0095,
+        "spread_pct": 0.82,
+        "iters": 16384,
+        "unit": "ns/val"
+      }
+    },
+    "native_8t": {
+      "matmul_f32_prefill": {
+        "value": 456.66,
+        "best": 467.404,
+        "median_ms": 0.147,
+        "spread_pct": 331.78,
+        "iters": 1024,
+        "unit": "GMAC/s"
+      },
+      "matmul_q7_prefill": {
+        "value": 445.183,
+        "best": 519.299,
+        "median_ms": 0.1507,
+        "spread_pct": 72.18,
+        "iters": 1024,
+        "unit": "GMAC/s"
+      },
+      "matmul_q4_prefill": {
+        "value": 524.362,
+        "best": 544.301,
+        "median_ms": 0.128,
+        "spread_pct": 61.75,
+        "iters": 1536,
+        "unit": "GMAC/s"
+      },
+      "matmul_t2_prefill": {
+        "value": 849.91,
+        "best": 857.895,
+        "median_ms": 0.079,
+        "spread_pct": 3.88,
+        "iters": 1536,
+        "unit": "GMAC/s"
+      },
+      "matmul_q7_decode": {
+        "value": 129.03,
+        "best": 147.246,
+        "median_ms": 0.0325,
+        "spread_pct": 33.41,
+        "iters": 8192,
+        "unit": "GMAC/s"
+      },
+      "matmul_q4_decode": {
+        "value": 199.698,
+        "best": 215.386,
+        "median_ms": 0.021,
+        "spread_pct": 20.88,
+        "iters": 8192,
+        "unit": "GMAC/s"
+      },
+      "matmul_t2_decode": {
+        "value": 202.28,
+        "best": 276.424,
+        "median_ms": 0.0207,
+        "spread_pct": 54.56,
+        "iters": 8192,
+        "unit": "GMAC/s"
+      }
+    },
+    "wasm_relaxed": {
+      "matmul_f32_prefill": {
+        "value": 36.441,
+        "best": 36.757,
+        "median_ms": 1.8416,
+        "spread_pct": 1.73,
+        "iters": 80,
+        "unit": "GMAC/s"
+      },
+      "matmul_q7_prefill": {
+        "value": 101.156,
+        "best": 101.394,
+        "median_ms": 0.6634,
+        "spread_pct": 0.51,
+        "iters": 192,
+        "unit": "GMAC/s"
+      },
+      "matmul_q4_prefill": {
+        "value": 99.065,
+        "best": 99.175,
+        "median_ms": 0.6774,
+        "spread_pct": 10.54,
+        "iters": 192,
+        "unit": "GMAC/s"
+      },
+      "matmul_t2_prefill": {
+        "value": 113.293,
+        "best": 113.672,
+        "median_ms": 0.5923,
+        "spread_pct": 1.05,
+        "iters": 352,
+        "unit": "GMAC/s"
+      },
+      "matmul_q7_decode": {
+        "value": 48.456,
+        "best": 48.854,
+        "median_ms": 0.0866,
+        "spread_pct": 3.67,
+        "iters": 1536,
+        "unit": "GMAC/s"
+      },
+      "matmul_q4_decode": {
+        "value": 57.752,
+        "best": 57.88,
+        "median_ms": 0.0726,
+        "spread_pct": 4,
+        "iters": 1792,
+        "unit": "GMAC/s"
+      },
+      "matmul_t2_decode": {
+        "value": 65.833,
+        "best": 66.091,
+        "median_ms": 0.0637,
+        "spread_pct": 6.03,
+        "iters": 2048,
+        "unit": "GMAC/s"
+      },
+      "softmax_64k": {
+        "value": 0.519,
+        "best": 0.515,
+        "median_ms": 0.034,
+        "spread_pct": 1.51,
+        "iters": 3584,
+        "unit": "ns/val"
+      },
+      "rms_norm_1024": {
+        "value": 0.395,
+        "best": 0.393,
+        "median_ms": 0.0259,
+        "spread_pct": 1.66,
+        "iters": 8192,
+        "unit": "ns/val"
+      },
+      "quantize_q7_64x1024": {
+        "value": 0.187,
+        "best": 0.186,
+        "median_ms": 0.0123,
+        "spread_pct": 16.11,
+        "iters": 12288,
+        "unit": "ns/val"
+      }
+    },
+    "wasm_simd128": {
+      "matmul_f32_prefill": {
+        "value": 22.151,
+        "best": 22.298,
+        "median_ms": 3.0296,
+        "spread_pct": 0.84,
+        "iters": 48,
+        "unit": "GMAC/s"
+      },
+      "matmul_q7_prefill": {
+        "value": 36.15,
+        "best": 36.214,
+        "median_ms": 1.8564,
+        "spread_pct": 0.63,
+        "iters": 80,
+        "unit": "GMAC/s"
+      },
+      "matmul_q4_prefill": {
+        "value": 43.194,
+        "best": 43.291,
+        "median_ms": 1.5536,
+        "spread_pct": 1.03,
+        "iters": 80,
+        "unit": "GMAC/s"
+      },
+      "matmul_t2_prefill": {
+        "value": 54.287,
+        "best": 54.463,
+        "median_ms": 1.2362,
+        "spread_pct": 0.43,
+        "iters": 112,
+        "unit": "GMAC/s"
+      },
+      "matmul_q7_decode": {
+        "value": 32.604,
+        "best": 32.748,
+        "median_ms": 0.1286,
+        "spread_pct": 0.76,
+        "iters": 1024,
+        "unit": "GMAC/s"
+      },
+      "matmul_q4_decode": {
+        "value": 31.203,
+        "best": 31.328,
+        "median_ms": 0.1344,
+        "spread_pct": 0.57,
+        "iters": 1024,
+        "unit": "GMAC/s"
+      },
+      "matmul_t2_decode": {
+        "value": 39.811,
+        "best": 40.069,
+        "median_ms": 0.1054,
+        "spread_pct": 1.19,
+        "iters": 1280,
+        "unit": "GMAC/s"
+      },
+      "softmax_64k": {
+        "value": 0.745,
+        "best": 0.744,
+        "median_ms": 0.0488,
+        "spread_pct": 3.95,
+        "iters": 4608,
+        "unit": "ns/val"
+      },
+      "rms_norm_1024": {
+        "value": 0.315,
+        "best": 0.315,
+        "median_ms": 0.0207,
+        "spread_pct": 0.34,
+        "iters": 8192,
+        "unit": "ns/val"
+      },
+      "quantize_q7_64x1024": {
+        "value": 0.211,
+        "best": 0.21,
+        "median_ms": 0.0138,
+        "spread_pct": 1.28,
+        "iters": 12288,
+        "unit": "ns/val"
+      }
+    }
+  }
+}

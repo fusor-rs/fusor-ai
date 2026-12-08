@@ -16,7 +16,7 @@ wasm:
       --config 'target.wasm32-unknown-unknown.rustflags=["-C", "target-feature=+simd128,+relaxed-simd"]' -- -D warnings
 
 host:
-    for file in packages/host/*.js packages/e2e/*.mjs scripts/*.mjs; do node --check "$file" || exit 1; done
+    for file in packages/host/*.js packages/e2e/*.mjs scripts/*.mjs benchmarks/*.mjs; do node --check "$file" || exit 1; done
     for file in scripts/*.sh; do bash -n "$file" || exit 1; done
     for file in models/*/reference/*.py; do python3 -m py_compile "$file" || exit 1; done
     node scripts/check-wasm-imports.mjs --selftest
@@ -37,3 +37,12 @@ new-product name directory:
 # (scripts/integrate.mjs): `just integrate ming oxr`, `just integrate --all`.
 integrate *args:
     node scripts/integrate.mjs {{args}}
+
+# Runs the kernel benchmark suite natively (1T/8T) and in Node V8 (SIMD128 + Relaxed SIMD),
+# saves `benchmarks/results/<version>.json`, and regenerates the version charts and README.
+bench *args:
+    node benchmarks/run.mjs {{args}}
+
+# Re-renders the SVG charts and `benchmarks/README.md` from `benchmarks/results/*.json`.
+bench-chart:
+    node benchmarks/render-charts.mjs

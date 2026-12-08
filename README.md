@@ -13,7 +13,7 @@ fusor-ai is a toolkit for on-device inference: SIMD kernels for quantized weight
 
 **In development · v0.1**: this is experimental software. APIs will change; don't rely on it for production yet. See [status and known limitations](#status-and-known-limitations).
 
-[Get started](#get-started) · [How it works](#how-it-works) · [The toolkit](#the-toolkit) · [Models](#models) · [Status](#status-and-known-limitations) · [Contributing](CONTRIBUTING.md)
+[Get started](#get-started) · [How it works](#how-it-works) · [The toolkit](#the-toolkit) · [Benchmarks](#benchmarks) · [Models](#models) · [Status](#status-and-known-limitations) · [Contributing](CONTRIBUTING.md)
 
 ## A model in one file
 
@@ -148,8 +148,20 @@ ming-wasm is a complete worked example, and [AGENTS.md](AGENTS.md#repository) sa
 | | `packages/ui` | `base.css`: the palette, layout, masthead, cards, controls and footer every product's page shares, linked before its own `app.css` |
 | Tools | `scripts/` | `build-runtime.sh`, `check-wasm-imports.mjs`, `check-layers.mjs`, `serve.mjs`, `install-tools.sh`, `integrate.mjs` (every model's outputs and timings against its baseline) |
 | | `tools/kernel-harness` | A page that replays the kernels with a page's run-time sizes (`node bench.mjs <module.wasm>`), for explaining kernel speed (`knowledge.md`) |
+| | `benchmarks/` | Reproducible native (1T/8T) and Node V8 (SIMD128 + Relaxed SIMD) kernel benchmark suite, versioned JSON results (`results/`), and generated SVG line charts (`charts/`, `just bench`) |
 
 On crates.io each toolkit crate is `fusor-ai-<name>`, such as `fusor-ai-kernels`, and its library keeps the short name (`use kernels::…`). The model crates are not published.
+
+## Benchmarks
+
+Kernel throughput across releases, measured apples-to-apples on Apple M4 Pro with `just bench` (see [benchmarks/README.md](benchmarks/README.md) for single-row decode, ops charts, raw JSON snapshots, and reproduction commands, and [docs/benchmarks.md](docs/benchmarks.md) for the optimization ledger):
+
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="benchmarks/charts/prefill-throughput-dark.svg">
+    <img src="benchmarks/charts/prefill-throughput-light.svg" alt="fusor-ai prefill matmul throughput across releases">
+  </picture>
+</p>
 
 ## Models
 
@@ -191,6 +203,8 @@ Each model's library, compiler, runtime and CLI live in `models/<model>/`. Its p
 | [motif-video-wasm](https://github.com/fusor-rs/motif-video-wasm) | Running the Motif-Video text- and image-to-video page and the `motif-video` CLI, and benchmarks |
 | [iris-wasm](https://github.com/fusor-rs/iris-wasm) | Running the Iris-3B text-to-image, depth and restoration page and the `iris` CLI, and benchmarks |
 | [pjit-21k-wasm](https://github.com/fusor-rs/pjit-21k-wasm) | Running the P-JiT 21K text-to-image page and the `pjit-21k` CLI, and benchmarks |
+| [Benchmarks](benchmarks/README.md) | Version-tracked kernel throughput charts, raw JSON results, and `just bench` reproduction |
+| [Optimization ledger](docs/benchmarks.md) | Wave-by-wave engineering breakdown of kernel, SME2, media, and block optimizations |
 | [Repository rules](AGENTS.md) | The layers, where new code goes, and the rules every change follows |
 | [Contributing](CONTRIBUTING.md) | Setup, checks and releasing |
 | [Brand](assets/brand/BRANDING.md) | The logo, its construction and its colors |
