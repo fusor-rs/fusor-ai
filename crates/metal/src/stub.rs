@@ -85,7 +85,17 @@ impl CommandBatch<'_> {
 
     pub fn set_bytes<T: Copy>(&mut self, _index: u32, _value: &T) {}
 
+    pub fn memory_barrier(&mut self) {}
+
     pub fn dispatch(&mut self, _grid: [u32; 3], _threadgroup: [u32; 3]) {}
+
+    pub fn dispatch_indirect(
+        &mut self,
+        _indirect_buffer: &MetalBuffer,
+        _offset: usize,
+        _threadgroup: [u32; 3],
+    ) {
+    }
 
     pub fn commit_and_wait(self) -> Result<f64, Error> {
         Err(Error::UnsupportedTarget)

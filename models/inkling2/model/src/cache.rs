@@ -8,6 +8,9 @@ use std::collections::VecDeque;
 
 // Maximum speculative nodes verified in one pass (tree or suffix lookup).
 pub const MAX_SPEC_NODES: usize = 32;
+// Extra ring slots beyond `sliding_window_size` so a batched forward of up to
+// 64 tokens never overwrites active prefix keys still inside token 0's window.
+const SLIDING_RING_SLACK: usize = 64;
 // Short follow-up questions after a cached prefix run in one pass without
 // storing a snapshot at their end (matches Hughie's replies.py policy).
 pub const SHORT_SUFFIX_TOKENS: usize = 128;
@@ -24,10 +27,11 @@ pub struct VisitCache {
     // Four ShortConv states per visit: 0=k_sconv, 1=v_sconv, 2=attn_sconv, 3=mlp_sconv.
     pub conv_states: [MetalBuffer; 4],
     pub conv_hist: [MetalBuffer; 4],
-    // Ring-buffer backup for sliding layers during speculative verification.
+    // Ring-buffer backup for sliding layers when speculative slots wrap around.
     ring_backup_k: Vec<u16>,
     ring_backup_v: Vec<u16>,
-    conv_backup: [Vec<f32>; 4],
+    commit_scratch_k: Vec<u16>,
+    commit_scratch_v: Vec<u16>,
 }
 
 impl VisitCache {
@@ -39,7 +43,7 @@ impl VisitCache {
     ) -> Result<Self, Error> {
         let is_sliding = config.is_sliding(layer_idx);
         let capacity = if is_sliding {
-            config.sliding_window_size
+            config.sliding_window_size + SLIDING_RING_SLACK
         } else {
             max_kv_size
         };
@@ -72,7 +76,8 @@ impl VisitCache {
             conv_hist,
             ring_backup_k: Vec::new(),
             ring_backup_v: Vec::new(),
-            conv_backup: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            commit_scratch_k: Vec::new(),
+            commit_scratch_v: Vec::new(),
         })
     }
 
@@ -84,14 +89,10 @@ impl VisitCache {
         }
     }
 
-    /// Saves ring slots that will be overwritten by `block_len` speculative
-    /// positions starting at `prefix_len`, plus the pre-step conv states.
+    /// Saves sliding ring slots that would overwrite live committed keys when
+    /// `prefix_len + block_len > capacity`.
     pub fn begin_speculative(&mut self, prefix_len: usize, block_len: usize) {
-        for (slot, state) in self.conv_states.iter().enumerate() {
-            self.conv_backup[slot].clear();
-            self.conv_backup[slot].extend_from_slice(state.as_slice::<f32>());
-        }
-        if !self.is_sliding {
+        if !self.is_sliding || prefix_len + block_len <= self.capacity {
             return;
         }
         let kv_width = self.n_kv * self.head_dim;
@@ -117,69 +118,65 @@ impl VisitCache {
         accepted_nodes: &[usize],
     ) {
         assert!(!accepted_nodes.is_empty());
-        let kv_width = self.n_kv * self.head_dim;
         let last_node = *accepted_nodes.last().expect("non-empty accepted path");
 
-        // Restore conv states from the final accepted node's recorded history.
         for slot in 0..4 {
-            let state_len = self.conv_states[slot].as_slice::<f32>().len();
+            let dst = self.conv_states[slot].as_slice_mut::<f32>();
+            let state_len = dst.len();
             let src_start = last_node * state_len;
-            let hist_copy =
-                self.conv_hist[slot].as_slice::<f32>()[src_start..src_start + state_len].to_vec();
-            self.conv_states[slot]
-                .as_slice_mut::<f32>()
-                .copy_from_slice(&hist_copy);
+            let hist = &self.conv_hist[slot].as_slice::<f32>()[src_start..src_start + state_len];
+            dst.copy_from_slice(hist);
         }
 
-        // Gather accepted nodes' KV vectors before restoring rejected ring slots.
-        let mut kept_k = vec![0u16; accepted_nodes.len() * kv_width];
-        let mut kept_v = vec![0u16; accepted_nodes.len() * kv_width];
-        {
-            let k_all = self.k_cache.as_slice::<u16>();
-            let v_all = self.v_cache.as_slice::<u16>();
-            for (step, &node) in accepted_nodes.iter().enumerate() {
-                let phys = self.phys_slot(prefix_len + node);
-                let src = phys * kv_width..(phys + 1) * kv_width;
-                let dst = step * kv_width..(step + 1) * kv_width;
-                kept_k[dst.clone()].copy_from_slice(&k_all[src.clone()]);
-                kept_v[dst].copy_from_slice(&v_all[src]);
-            }
+        let is_linear_prefix = accepted_nodes
+            .iter()
+            .enumerate()
+            .all(|(step, &node)| step == node);
+        if is_linear_prefix {
+            self.restore_ring_range(prefix_len, accepted_nodes.len()..block_len);
+            return;
         }
+        self.compact_tree_kv(prefix_len, block_len, accepted_nodes);
+    }
 
-        // Restore overwritten ring slots first, then write the compacted accepted path.
-        if self.is_sliding {
-            let k_mut = self.k_cache.as_slice_mut::<u16>();
-            let v_mut = self.v_cache.as_slice_mut::<u16>();
-            for offset in 0..block_len {
-                let slot = (prefix_len + offset) % self.capacity;
-                let dst = slot * kv_width..(slot + 1) * kv_width;
-                let src = offset * kv_width..(offset + 1) * kv_width;
-                k_mut[dst.clone()].copy_from_slice(&self.ring_backup_k[src.clone()]);
-                v_mut[dst].copy_from_slice(&self.ring_backup_v[src]);
-            }
+    fn compact_tree_kv(&mut self, prefix_len: usize, block_len: usize, accepted_nodes: &[usize]) {
+        let kv_width = self.n_kv * self.head_dim;
+        let kept_elems = accepted_nodes.len() * kv_width;
+        self.commit_scratch_k.resize(kept_elems, 0);
+        self.commit_scratch_v.resize(kept_elems, 0);
+        let k_all = self.k_cache.as_slice::<u16>();
+        let v_all = self.v_cache.as_slice::<u16>();
+        for (step, &node) in accepted_nodes.iter().enumerate() {
+            let phys = self.phys_slot(prefix_len + node);
+            let src = phys * kv_width..(phys + 1) * kv_width;
+            let dst = step * kv_width..(step + 1) * kv_width;
+            self.commit_scratch_k[dst.clone()].copy_from_slice(&k_all[src.clone()]);
+            self.commit_scratch_v[dst].copy_from_slice(&v_all[src]);
         }
+        self.restore_ring_range(prefix_len, 0..block_len);
+        let k_mut = self.k_cache.as_slice_mut::<u16>();
+        let v_mut = self.v_cache.as_slice_mut::<u16>();
         for step in 0..accepted_nodes.len() {
-            let phys = self.phys_slot(prefix_len + step);
+            let phys = if self.is_sliding {
+                (prefix_len + step) % self.capacity
+            } else {
+                prefix_len + step
+            };
             let dst = phys * kv_width..(phys + 1) * kv_width;
             let src = step * kv_width..(step + 1) * kv_width;
-            self.k_cache.as_slice_mut::<u16>()[dst.clone()].copy_from_slice(&kept_k[src.clone()]);
-            self.v_cache.as_slice_mut::<u16>()[dst].copy_from_slice(&kept_v[src]);
+            k_mut[dst.clone()].copy_from_slice(&self.commit_scratch_k[src.clone()]);
+            v_mut[dst].copy_from_slice(&self.commit_scratch_v[src]);
         }
     }
 
-    pub fn abort_speculative(&mut self, prefix_len: usize, block_len: usize) {
-        for slot in 0..4 {
-            self.conv_states[slot]
-                .as_slice_mut::<f32>()
-                .copy_from_slice(&self.conv_backup[slot]);
-        }
-        if !self.is_sliding {
+    fn restore_ring_range(&mut self, prefix_len: usize, range: std::ops::Range<usize>) {
+        if !self.is_sliding || prefix_len + range.end <= self.capacity {
             return;
         }
         let kv_width = self.n_kv * self.head_dim;
         let k_mut = self.k_cache.as_slice_mut::<u16>();
         let v_mut = self.v_cache.as_slice_mut::<u16>();
-        for offset in 0..block_len {
+        for offset in range {
             let slot = (prefix_len + offset) % self.capacity;
             let dst = slot * kv_width..(slot + 1) * kv_width;
             let src = offset * kv_width..(offset + 1) * kv_width;
@@ -270,13 +267,6 @@ impl ModelCache {
             visit.commit_speculative_path(prefix, block_len, accepted_nodes);
         }
         self.seq_len += accepted_nodes.len();
-    }
-
-    pub fn abort_speculative(&mut self, block_len: usize) {
-        let prefix = self.seq_len;
-        for visit in &mut self.visits {
-            visit.abort_speculative(prefix, block_len);
-        }
     }
 
     pub fn snapshot(&self, tokens: &[u32]) -> CacheSnapshot {

@@ -70,11 +70,20 @@ unsafe extern "C" {
         len: usize,
         index: u32,
     );
+    pub(crate) fn fusor_metal_batch_memory_barrier(batch: *const RawBatch);
     pub(crate) fn fusor_metal_batch_dispatch(
         batch: *const RawBatch,
         grid_x: u32,
         grid_y: u32,
         grid_z: u32,
+        tg_x: u32,
+        tg_y: u32,
+        tg_z: u32,
+    );
+    pub(crate) fn fusor_metal_batch_dispatch_indirect(
+        batch: *const RawBatch,
+        indirect_buf_handle: *mut c_void,
+        indirect_offset: usize,
         tg_x: u32,
         tg_y: u32,
         tg_z: u32,

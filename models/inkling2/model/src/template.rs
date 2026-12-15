@@ -77,13 +77,35 @@ pub struct ToolFunctionSpec {
     pub parameters: Value,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PromptOptions<'opt> {
+    pub reasoning_effort: Option<&'opt str>,
+    pub force_text_channel: bool,
+}
+
 /// Renders an OpenAI-style chat request into Inkling 2's exact token grammar.
 pub fn render_inkling_prompt(
     messages: &[ChatMessage],
     tools: &[ToolSpec],
     reasoning_effort: Option<&str>,
 ) -> String {
-    let effort = format_effort(reasoning_effort);
+    render_inkling_prompt_with_options(
+        messages,
+        tools,
+        PromptOptions {
+            reasoning_effort,
+            force_text_channel: false,
+        },
+    )
+}
+
+/// Renders an OpenAI-style chat request with explicit thinking-channel control.
+pub fn render_inkling_prompt_with_options(
+    messages: &[ChatMessage],
+    tools: &[ToolSpec],
+    options: PromptOptions<'_>,
+) -> String {
+    let effort = format_effort(options.reasoning_effort);
     let mut out = String::new();
     if !tools.is_empty() {
         append_tool_declarations(&mut out, tools);
@@ -98,6 +120,9 @@ pub fn render_inkling_prompt(
     }
     if !effort_emitted {
         append_effort_message(&mut out, effort);
+    }
+    if options.force_text_channel {
+        out.push_str("<|message_model|><|content_text|>");
     }
     out
 }
@@ -217,7 +242,10 @@ fn find_tool_name<'a>(messages: &'a [ChatMessage], call_id: &str) -> Option<&'a 
 
 #[cfg(test)]
 mod tests {
-    use super::{ChatMessage, MessageContent, ToolFunctionSpec, ToolSpec, render_inkling_prompt};
+    use super::{
+        ChatMessage, MessageContent, PromptOptions, ToolFunctionSpec, ToolSpec,
+        render_inkling_prompt, render_inkling_prompt_with_options,
+    };
     use serde_json::json;
 
     #[test]
@@ -254,5 +282,16 @@ mod tests {
         assert!(
             rendered.ends_with("<|message_user|><|content_text|>What time is it?<|end_message|>")
         );
+
+        let forced = render_inkling_prompt_with_options(
+            &messages,
+            &[],
+            PromptOptions {
+                reasoning_effort: Some("none"),
+                force_text_channel: true,
+            },
+        );
+        assert!(forced.contains("Thinking effort level: 0<|end_message|>"));
+        assert!(forced.ends_with("<|end_message|><|message_model|><|content_text|>"));
     }
 }

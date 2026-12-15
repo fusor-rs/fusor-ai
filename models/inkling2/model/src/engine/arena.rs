@@ -3,9 +3,82 @@ use crate::config::TextConfig;
 use crate::gpu::{MetalBuffer, MetalContext};
 
 pub const MAX_BLOCKS: usize = 16;
-pub const FLASH_SPLITS: usize = 16;
+pub const FLASH_SPLITS: usize = 64;
+pub const FLASH_ROWS: usize = 8;
+pub const FLASH_THREADS: u32 = 128;
+const FLASH_MIN_SPLIT_KEYS: usize = 512;
+pub const MAX_CAPTURES: usize = 8;
 
-/// Pre-allocated static unified-memory workspace for zero-allocation inference.
+/// Keys per attention split for a KV cache of `kv_capacity` slots. It depends only on the cache,
+/// never on the batch, so a query row reduces in the same order alone or in a speculative batch;
+/// and any key span of at most `kv_capacity` keys touches at most `FLASH_SPLITS` splits.
+pub fn flash_split_keys(kv_capacity: usize) -> usize {
+    kv_capacity
+        .div_ceil(FLASH_SPLITS - 1)
+        .next_power_of_two()
+        .max(FLASH_MIN_SPLIT_KEYS)
+}
+
+/// Splits a launch dispatches for a key span of at most `span_keys` keys starting anywhere.
+pub fn flash_split_count(span_keys: usize, split_keys: usize) -> u32 {
+    (span_keys.div_ceil(split_keys) + 1).min(FLASH_SPLITS) as u32
+}
+
+pub struct CtrlScratch {
+    pub in_bf16: MetalBuffer,
+    pub hidden_f32: MetalBuffer,
+    pub blend_f32: MetalBuffer,
+}
+
+pub struct RouterScratch {
+    pub scores: MetalBuffer,
+    pub biased: MetalBuffer,
+    pub indices: MetalBuffer,
+    pub weights: MetalBuffer,
+    pub active_experts: MetalBuffer,
+    pub expert_offsets: MetalBuffer,
+    pub hot_active_experts: MetalBuffer,
+    pub hot_expert_offsets: MetalBuffer,
+    pub sorted_tokens: MetalBuffer,
+    pub sorted_routes: MetalBuffer,
+    pub indirect_args: MetalBuffer,
+}
+
+impl CtrlScratch {
+    fn new(ctx: &MetalContext, text: &TextConfig, max_batch: usize) -> Result<Self, Error> {
+        let row_elems = max_batch * text.hidden_size;
+        let ctrl_rank = text
+            .loop_config
+            .as_ref()
+            .map_or(1, |looped| looped.gate_rank)
+            .max(1);
+        Ok(Self {
+            in_bf16: ctx.alloc_typed::<u16>(3 * 2 * row_elems)?,
+            hidden_f32: ctx.alloc_typed::<f32>(3 * max_batch * ctrl_rank)?,
+            blend_f32: ctx.alloc_typed::<f32>(3 * row_elems)?,
+        })
+    }
+}
+
+impl RouterScratch {
+    fn new(ctx: &MetalContext, text: &TextConfig, max_batch: usize) -> Result<Self, Error> {
+        let routes = max_batch * text.num_experts_per_tok;
+        Ok(Self {
+            scores: ctx.alloc_typed::<f32>(max_batch * text.n_routed_experts)?,
+            biased: ctx.alloc_typed::<f32>(max_batch * text.n_routed_experts)?,
+            indices: ctx.alloc_typed::<u32>(routes)?,
+            weights: ctx.alloc_typed::<f32>(routes)?,
+            active_experts: ctx.alloc_typed::<u32>(text.n_routed_experts)?,
+            expert_offsets: ctx.alloc_typed::<u32>(text.n_routed_experts + 1)?,
+            hot_active_experts: ctx.alloc_typed::<u32>(text.n_routed_experts)?,
+            hot_expert_offsets: ctx.alloc_typed::<u32>(text.n_routed_experts + 1)?,
+            sorted_tokens: ctx.alloc_typed::<u32>(routes)?,
+            sorted_routes: ctx.alloc_typed::<u32>(routes)?,
+            indirect_args: ctx.alloc_typed::<u32>(12)?,
+        })
+    }
+}
+
 pub struct Arena {
     pub max_batch: usize,
     pub hidden: usize,
@@ -25,6 +98,7 @@ pub struct Arena {
     pub prelude_blocks_f32: MetalBuffer,
     pub bank_f32: MetalBuffer,
     pub msgs_f32: MetalBuffer,
+    pub ctrl: CtrlScratch,
     pub attn_mixed_f32: MetalBuffer,
     pub mlp_mixed_f32: MetalBuffer,
     pub q_normed: MetalBuffer,
@@ -39,23 +113,20 @@ pub struct Arena {
     pub r_buf: MetalBuffer,
     pub gate_buf: MetalBuffer,
     pub sinks: MetalBuffer,
-    pub dyn_w: MetalBuffer,
+    pub dyn_k_w: MetalBuffer,
+    pub dyn_v_w: MetalBuffer,
     pub flash_partials: MetalBuffer,
     pub attn_out: MetalBuffer,
     pub o_out: MetalBuffer,
     pub attn_conv_bf16: MetalBuffer,
     pub residual_f32: MetalBuffer,
-    pub router_indices: MetalBuffer,
-    pub router_weights: MetalBuffer,
-    pub active_experts: MetalBuffer,
-    pub expert_offsets: MetalBuffer,
-    pub sorted_tokens: MetalBuffer,
-    pub sorted_routes: MetalBuffer,
+    pub router: RouterScratch,
     pub act_buf: MetalBuffer,
     pub route_out: MetalBuffer,
     pub moe_out: MetalBuffer,
     pub final_mixed_f32: MetalBuffer,
     pub final_normed: MetalBuffer,
+    pub capture_bf16: MetalBuffer,
     pub dummy_bf16: MetalBuffer,
     pub dummy_f32: MetalBuffer,
 }
@@ -93,6 +164,9 @@ impl ArenaDims {
 impl Arena {
     pub fn new(ctx: &MetalContext, text: &TextConfig, max_batch: usize) -> Result<Self, Error> {
         let dim = ArenaDims::new(text, max_batch);
+        let alloc_u16 = |count| ctx.alloc_typed::<u16>(count);
+        let alloc_f32 = |count| ctx.alloc_typed::<f32>(count);
+        let alloc_u32 = |count| ctx.alloc_typed::<u32>(count);
         Ok(Self {
             max_batch,
             hidden: dim.hidden,
@@ -101,93 +175,48 @@ impl Arena {
             r_dim: dim.r_dim,
             inter: dim.inter,
             top_k: dim.top_k,
-            token_ids: ctx.alloc_typed::<u32>(max_batch)?,
-            positions: ctx.alloc_typed::<u32>(max_batch)?,
+            token_ids: alloc_u32(max_batch)?,
+            positions: alloc_u32(max_batch)?,
             tree_parents: ctx.alloc_typed::<i32>(max_batch)?,
             tree_masks: ctx.alloc_typed::<u64>(max_batch)?,
-            cur_bf16: ctx.alloc_typed::<u16>(dim.row_elems)?,
-            cur_f32: ctx.alloc_typed::<f32>(dim.row_elems)?,
-            blocks_f32: ctx.alloc_typed::<f32>(MAX_BLOCKS * dim.row_elems)?,
-            prelude_f32: ctx.alloc_typed::<f32>(dim.row_elems)?,
-            prelude_blocks_f32: ctx.alloc_typed::<f32>(MAX_BLOCKS * dim.row_elems)?,
-            bank_f32: ctx.alloc_typed::<f32>(MAX_BLOCKS * dim.row_elems)?,
-            msgs_f32: ctx.alloc_typed::<f32>(4 * dim.row_elems)?,
-            attn_mixed_f32: ctx.alloc_typed::<f32>(3 * dim.row_elems)?,
-            mlp_mixed_f32: ctx.alloc_typed::<f32>(dim.row_elems)?,
-            q_normed: ctx.alloc_typed::<u16>(dim.row_elems)?,
-            k_normed: ctx.alloc_typed::<u16>(dim.row_elems)?,
-            v_normed: ctx.alloc_typed::<u16>(dim.row_elems)?,
-            mlp_normed: ctx.alloc_typed::<u16>(dim.row_elems)?,
-            q_buf: ctx.alloc_typed::<u16>(max_batch * dim.q_dim)?,
-            k_raw: ctx.alloc_typed::<u16>(max_batch * dim.kv_dim)?,
-            v_raw: ctx.alloc_typed::<u16>(max_batch * dim.kv_dim)?,
-            k_conv: ctx.alloc_typed::<u16>(max_batch * dim.kv_dim)?,
-            v_conv: ctx.alloc_typed::<u16>(max_batch * dim.kv_dim)?,
-            r_buf: ctx.alloc_typed::<u16>(max_batch * dim.r_dim)?,
-            gate_buf: ctx.alloc_typed::<u16>(max_batch * dim.q_dim)?,
-            sinks: ctx.alloc_typed::<u16>(max_batch * text.num_attention_heads)?,
-            dyn_w: ctx.alloc_typed::<u16>(max_batch * dim.dyn_dim)?,
-            flash_partials: ctx.alloc_typed::<f32>(dim.flash_elems)?,
-            attn_out: ctx.alloc_typed::<u16>(max_batch * dim.q_dim)?,
-            o_out: ctx.alloc_typed::<u16>(dim.row_elems)?,
-            attn_conv_bf16: ctx.alloc_typed::<u16>(dim.row_elems)?,
-            residual_f32: ctx.alloc_typed::<f32>(dim.row_elems)?,
-            router_indices: ctx.alloc_typed::<u32>(dim.routes)?,
-            router_weights: ctx.alloc_typed::<f32>(dim.routes)?,
-            active_experts: ctx.alloc_typed::<u32>(text.n_routed_experts)?,
-            expert_offsets: ctx.alloc_typed::<u32>(text.n_routed_experts + 1)?,
-            sorted_tokens: ctx.alloc_typed::<u32>(dim.routes)?,
-            sorted_routes: ctx.alloc_typed::<u32>(dim.routes)?,
-            act_buf: ctx.alloc_typed::<u16>(dim.routes * dim.inter)?,
-            route_out: ctx.alloc_typed::<u16>(dim.routes * dim.hidden)?,
-            moe_out: ctx.alloc_typed::<u16>(dim.row_elems)?,
-            final_mixed_f32: ctx.alloc_typed::<f32>(dim.row_elems)?,
-            final_normed: ctx.alloc_typed::<u16>(dim.row_elems)?,
-            dummy_bf16: ctx.alloc_typed::<u16>(dim.row_elems)?,
-            dummy_f32: ctx.alloc_typed::<f32>(dim.row_elems)?,
+            cur_bf16: alloc_u16(dim.row_elems)?,
+            cur_f32: alloc_f32(dim.row_elems)?,
+            blocks_f32: alloc_f32(MAX_BLOCKS * dim.row_elems)?,
+            prelude_f32: alloc_f32(dim.row_elems)?,
+            prelude_blocks_f32: alloc_f32(MAX_BLOCKS * dim.row_elems)?,
+            bank_f32: alloc_f32(MAX_BLOCKS * dim.row_elems)?,
+            msgs_f32: alloc_f32(4 * dim.row_elems)?,
+            ctrl: CtrlScratch::new(ctx, text, max_batch)?,
+            attn_mixed_f32: alloc_f32(3 * dim.row_elems)?,
+            mlp_mixed_f32: alloc_f32(dim.row_elems)?,
+            q_normed: alloc_u16(dim.row_elems)?,
+            k_normed: alloc_u16(dim.row_elems)?,
+            v_normed: alloc_u16(dim.row_elems)?,
+            mlp_normed: alloc_u16(dim.row_elems)?,
+            q_buf: alloc_u16(max_batch * dim.q_dim)?,
+            k_raw: alloc_u16(max_batch * dim.kv_dim)?,
+            v_raw: alloc_u16(max_batch * dim.kv_dim)?,
+            k_conv: alloc_u16(max_batch * dim.kv_dim)?,
+            v_conv: alloc_u16(max_batch * dim.kv_dim)?,
+            r_buf: alloc_u16(max_batch * dim.r_dim)?,
+            gate_buf: alloc_u16(max_batch * dim.q_dim)?,
+            sinks: alloc_u16(max_batch * text.num_attention_heads)?,
+            dyn_k_w: alloc_u16(max_batch * dim.dyn_dim)?,
+            dyn_v_w: alloc_u16(max_batch * dim.dyn_dim)?,
+            flash_partials: alloc_f32(dim.flash_elems)?,
+            attn_out: alloc_u16(max_batch * dim.q_dim)?,
+            o_out: alloc_u16(dim.row_elems)?,
+            attn_conv_bf16: alloc_u16(dim.row_elems)?,
+            residual_f32: alloc_f32(dim.row_elems)?,
+            router: RouterScratch::new(ctx, text, max_batch)?,
+            act_buf: alloc_u16(dim.routes * dim.inter)?,
+            route_out: alloc_u16(dim.routes * dim.hidden)?,
+            moe_out: alloc_u16(dim.row_elems)?,
+            final_mixed_f32: alloc_f32(dim.row_elems)?,
+            final_normed: alloc_u16(dim.row_elems)?,
+            capture_bf16: alloc_u16(MAX_CAPTURES * dim.row_elems)?,
+            dummy_bf16: alloc_u16(dim.row_elems)?,
+            dummy_f32: alloc_f32(dim.row_elems)?,
         })
     }
-}
-
-/// Groups `(token, slot)` routes by `expert_id` into CSR arrays directly in
-/// unified memory so each active expert's weights are streamed once per layer.
-pub fn build_expert_csr(arena: &mut Arena, m_rows: usize, num_experts: usize) -> usize {
-    let total_routes = m_rows * arena.top_k;
-    let indices = &arena.router_indices.as_slice::<u32>()[..total_routes];
-    let mut counts = vec![0u32; num_experts];
-    for &expert in indices {
-        counts[expert as usize] += 1;
-    }
-
-    let mut active_count = 0usize;
-    let mut expert_to_active = vec![usize::MAX; num_experts];
-    let mut running = 0u32;
-    {
-        let active_out = arena.active_experts.as_slice_mut::<u32>();
-        let offsets_out = arena.expert_offsets.as_slice_mut::<u32>();
-        for (expert, &count) in counts.iter().enumerate() {
-            if count == 0 {
-                continue;
-            }
-            expert_to_active[expert] = active_count;
-            active_out[active_count] = expert as u32;
-            offsets_out[active_count] = running;
-            running += count;
-            active_count += 1;
-        }
-        offsets_out[active_count] = running;
-    }
-
-    let mut cursor = arena.expert_offsets.as_slice::<u32>()[..active_count].to_vec();
-    let indices_copy = indices.to_vec();
-    let tokens_out = arena.sorted_tokens.as_slice_mut::<u32>();
-    let routes_out = arena.sorted_routes.as_slice_mut::<u32>();
-    for (route_idx, &expert) in indices_copy.iter().enumerate() {
-        let active_idx = expert_to_active[expert as usize];
-        let pos = cursor[active_idx] as usize;
-        cursor[active_idx] += 1;
-        tokens_out[pos] = (route_idx / arena.top_k) as u32;
-        routes_out[pos] = route_idx as u32;
-    }
-    active_count
 }

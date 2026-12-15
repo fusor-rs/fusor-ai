@@ -4,9 +4,10 @@
 
 use crate::Error;
 use crate::config::{ModelConfig, MtpConfig, TextConfig};
-use crate::dfloat11::{DFloat11Host, DFloat11Matrix};
+use crate::dfloat11::{DFloat11Host, DFloat11Matrix, GemvTarget, SplitTarget};
 use crate::float16::{bf16_to_f32, f32_to_bf16};
-use crate::gpu::{MetalBuffer, MetalContext};
+use crate::gpu::params::DFloat11Params;
+use crate::gpu::{CommandBatch, MetalBuffer, MetalContext};
 use crate::lm_head::{ExactLmHead, QuantizedShadow};
 use crate::mmap::MappedFile;
 use serde::Deserialize;
@@ -147,13 +148,29 @@ impl CheckpointFiles {
     }
 }
 
-/// Dense projection stored both as lossless DFloat11 (for memory-bound decode)
-/// and BF16 (for hardware simdgroup-matrix prefill GEMM).
+const RAW_BF16_WORKING_SET_MIN: u64 = 24 * 1024 * 1024 * 1024;
+
+/// Returns whether raw BF16 dense attention projections are active on `ctx`.
+/// Enabled automatically when Metal's recommended working set is at least 24 GiB
+/// (or overridden via `INKLING_DENSE_BF16=0|1`).
+pub fn prefers_raw_bf16_dense(ctx: &MetalContext) -> bool {
+    if let Ok(val) = std::env::var("INKLING_DENSE_BF16") {
+        return val != "0";
+    }
+    ctx.info().recommended_working_set >= RAW_BF16_WORKING_SET_MIN
+}
+
+pub enum DenseBackend {
+    Bf16(MetalBuffer),
+    DFloat11(DFloat11Matrix),
+}
+
+/// Lossless dense projection backed either by raw `BF16` (`16.0` bits/wt on
+/// `>= 24 GiB` working-set Macs) or `DF11-BP3` (`~11.4` bits/wt).
 pub struct DenseProjection {
     pub out_dim: usize,
     pub in_dim: usize,
-    pub dfloat11: DFloat11Matrix,
-    pub bf16: MetalBuffer,
+    pub backend: DenseBackend,
     pub bits_per_weight: f64,
 }
 
@@ -164,73 +181,179 @@ impl DenseProjection {
         out_dim: usize,
         in_dim: usize,
     ) -> Result<Self, Error> {
-        let host = DFloat11Host::encode(data, out_dim, in_dim);
-        let bits_per_weight = host.bits_per_weight();
-        let dfloat11 = host.upload(ctx)?;
-        let bf16 = ctx.upload_slice(data)?;
+        if prefers_raw_bf16_dense(ctx) {
+            Self::from_raw_bf16(ctx, data, out_dim, in_dim)
+        } else {
+            Self::from_dfloat11(ctx, data, out_dim, in_dim)
+        }
+    }
+
+    pub fn from_raw_bf16(
+        ctx: &MetalContext,
+        data: &[u16],
+        out_dim: usize,
+        in_dim: usize,
+    ) -> Result<Self, Error> {
+        assert_eq!(data.len(), out_dim * in_dim);
         Ok(Self {
             out_dim,
             in_dim,
-            dfloat11,
-            bf16,
+            backend: DenseBackend::Bf16(ctx.upload_slice(data)?),
+            bits_per_weight: 16.0,
+        })
+    }
+
+    pub fn from_dfloat11(
+        ctx: &MetalContext,
+        data: &[u16],
+        out_dim: usize,
+        in_dim: usize,
+    ) -> Result<Self, Error> {
+        let host = DFloat11Host::encode(data, out_dim, in_dim);
+        let bits_per_weight = host.bits_per_weight();
+        let dfloat11 = host.upload(ctx)?;
+        Ok(Self {
+            out_dim,
+            in_dim,
+            backend: DenseBackend::DFloat11(dfloat11),
             bits_per_weight,
         })
+    }
+
+    pub fn encode_gemv(
+        &self,
+        ctx: &MetalContext,
+        batch: &mut CommandBatch<'_>,
+        target: &GemvTarget<'_>,
+    ) {
+        self.encode_split(
+            ctx,
+            batch,
+            &SplitTarget {
+                in0: target.input_bf16,
+                in1: target.input_bf16,
+                outs: [
+                    target.out_bf16,
+                    target.out_bf16,
+                    target.out_bf16,
+                    target.out_bf16,
+                ],
+                dummy_f32: target.out_f32,
+                rows: target.rows,
+                splits: [0, 0, 0],
+                in_split_row: 0,
+                write_f32: target.write_f32,
+            },
+        );
+    }
+
+    pub(crate) fn encode_split(
+        &self,
+        ctx: &MetalContext,
+        batch: &mut CommandBatch<'_>,
+        target: &SplitTarget<'_>,
+    ) {
+        match &self.backend {
+            DenseBackend::DFloat11(mat) => mat.encode_split(ctx, batch, target),
+            DenseBackend::Bf16(w_buf) => self.encode_raw_bf16_split(ctx, batch, w_buf, target),
+        }
+    }
+
+    fn encode_raw_bf16_split(
+        &self,
+        ctx: &MetalContext,
+        batch: &mut CommandBatch<'_>,
+        w_buf: &MetalBuffer,
+        target: &SplitTarget<'_>,
+    ) {
+        let params = DFloat11Params {
+            top7_packed: 0,
+            rows: target.rows as u32,
+            cols: self.out_dim as u32,
+            inner: self.in_dim as u32,
+            k_blocks: 0,
+            quad_stride: 0,
+            out_f32: u32::from(target.write_f32),
+            split0: target.splits[0],
+            split1: target.splits[1],
+            split2: target.splits[2],
+            in_split_row: target.in_split_row,
+        };
+        let use_tiled = target.rows >= 9
+            && (target.in_split_row == 0 || target.in_split_row.is_multiple_of(32));
+        batch.set_pipeline(if use_tiled {
+            &ctx.pipelines().bf16_split_gemm_tiled
+        } else {
+            &ctx.pipelines().bf16_split_gemv_rows
+        });
+        batch.set_buffer(0, target.in0, 0);
+        batch.set_buffer(1, target.in1, 0);
+        batch.set_buffer(2, w_buf, 0);
+        batch.set_buffer(3, target.outs[0], 0);
+        batch.set_buffer(4, target.outs[1], 0);
+        batch.set_buffer(5, target.outs[2], 0);
+        batch.set_buffer(6, target.outs[3], 0);
+        batch.set_buffer(7, target.dummy_f32, 0);
+        batch.set_bytes(8, &params);
+        if use_tiled {
+            batch.dispatch(
+                [
+                    (self.out_dim as u32).div_ceil(32),
+                    (target.rows as u32).div_ceil(16),
+                    1,
+                ],
+                [128, 1, 1],
+            );
+        } else {
+            batch.dispatch([(self.out_dim as u32).div_ceil(8), 1, 1], [64, 1, 1]);
+        }
     }
 }
 
 pub enum ConvWeights {
     Static {
-        // [channels, kernel_size] BF16 (oldest-to-newest order matching kernels.py).
         weight: MetalBuffer,
     },
     Dynamic {
-        // [kernel_size, channels] BF16 (lag 0..kernel_size).
         static_weight: MetalBuffer,
-        // [num_kv * kernel_size, hidden_size] BF16.
         weight_proj: MetalBuffer,
     },
 }
 
 pub struct AttentionWeights {
-    pub q_proj: DenseProjection,
-    pub k_proj: DenseProjection,
-    pub v_proj: DenseProjection,
-    pub r_proj: DenseProjection,
-    pub gate_proj: DenseProjection,
+    pub qrgs_proj: DenseProjection,
+    pub kv_proj: DenseProjection,
     pub o_proj: DenseProjection,
-    pub sink_proj: MetalBuffer, // [n_heads, D] BF16
-    pub q_scale: MetalBuffer,   // [n_heads, head_dim] BF16
-    pub rel_scale: MetalBuffer, // [n_heads, d_rel] BF16
-    pub rel_proj: MetalBuffer,  // [d_rel, rel_extent] BF16
+    pub q_scale: MetalBuffer,
+    pub rel_scale: MetalBuffer,
+    // Transposed to `[rel_extent, d_rel]` BF16 for coalesced 32-byte reads per distance.
+    pub rel_proj: MetalBuffer,
     pub k_sconv: ConvWeights,
     pub v_sconv: ConvWeights,
 }
 
 pub struct MessageControllerWeights {
-    pub down_weight: MetalBuffer,   // [rank, 2*D] BF16
-    pub forget_weight: MetalBuffer, // [D, rank] BF16
-    pub gain_weight: MetalBuffer,   // [D, rank] BF16
+    pub down_weight: MetalBuffer,
+    // Transposed to `[rank, D]` BF16 for coalesced reads across 256 threads.
+    pub forget_weight: MetalBuffer,
+    pub gain_weight: MetalBuffer,
 }
 
 pub enum ExpertWeights {
     Nvfp4 {
-        w_gate: MetalBuffer,  // [E, I, D/2]
-        s_gate: MetalBuffer,  // [E, I, D/16] FP8 E4M3
-        gs_gate: MetalBuffer, // [E] FP32
-        w_up: MetalBuffer,
-        s_up: MetalBuffer,
+        w_gate_up: MetalBuffer,
+        s_gate_up: MetalBuffer,
+        gs_gate: MetalBuffer,
         gs_up: MetalBuffer,
-        w_down: MetalBuffer, // [E, D, I/2]
-        s_down: MetalBuffer, // [E, D, I/16]
+        w_down: MetalBuffer,
+        s_down: MetalBuffer,
         gs_down: MetalBuffer,
     },
     Mxfp8 {
-        w_gate: MetalBuffer, // [E, I, D] FP8 E4M3
-        s_gate: MetalBuffer, // [E, I, D/32] E8M0
-        w_up: MetalBuffer,
-        s_up: MetalBuffer,
-        w_down: MetalBuffer, // [E, D, I]
-        s_down: MetalBuffer, // [E, D, I/32]
+        w_gate_up: MetalBuffer,
+        s_gate_up: MetalBuffer,
+        w_down: MetalBuffer,
+        s_down: MetalBuffer,
     },
 }
 
@@ -253,6 +376,12 @@ pub enum LayerNorms {
     },
 }
 
+pub struct LayerControllers {
+    pub qkv: MessageControllerWeights,
+    pub qkv_gamma: MetalBuffer,
+    pub mlp: MessageControllerWeights,
+}
+
 pub struct LayerWeights {
     pub is_sliding: bool,
     pub is_block_boundary: bool,
@@ -262,7 +391,7 @@ pub struct LayerWeights {
     pub attn: AttentionWeights,
     pub attn_sconv: MetalBuffer, // [D, 4] BF16
     pub mlp_sconv: MetalBuffer,  // [D, 4] BF16
-    pub controllers: Option<[MessageControllerWeights; 4]>,
+    pub controllers: Option<LayerControllers>,
     pub moe: MoeWeights,
 }
 
@@ -361,18 +490,60 @@ pub struct HostModel {
 }
 
 impl ModelWeights {
-    /// Loads a native Hugging Face Inkling 2 Mini checkpoint folder directly.
+    /// Loads a native Hugging Face Inkling 2 Mini checkpoint folder directly,
+    /// streaming one layer at a time to avoid duplicating multi-GB host buffers.
     pub fn load_checkpoint(ctx: &MetalContext, folder: &Path) -> Result<Self, Error> {
         let config = ModelConfig::load(folder)?;
         let files = CheckpointFiles::open_folder(folder)?;
-        let host = extract_host_model(&config, &files)?;
-        let mut weights = Self::from_host(ctx, &host)?;
-        if let Some(mtp) = &config.mtp_config
-            && (files.has("mtp.mask_embed") || files.has("model.mtp.mask_embed"))
-        {
-            weights.dspark = Some(load_dspark_weights(ctx, mtp, &files, &host.lm_head)?);
+        let text = &config.text_config;
+        let mut layers = Vec::with_capacity(text.num_hidden_layers);
+        let mut bpw_sum = 0.0f64;
+        let mut bpw_count = 0usize;
+        for layer_idx in 0..text.num_hidden_layers {
+            let host_layer = load_checkpoint_layer(&files, text, layer_idx)?;
+            let uploaded = upload_layer(ctx, text, &host_layer)?;
+            bpw_sum += uploaded.attn.qrgs_proj.bits_per_weight
+                + uploaded.attn.kv_proj.bits_per_weight
+                + uploaded.attn.o_proj.bits_per_weight;
+            bpw_count += 3;
+            layers.push(uploaded);
         }
-        Ok(weights)
+        let message_queries = if text.loop_config.is_some() {
+            Some(ctx.upload_slice(&load_message_queries(&files, text.hidden_size)?)?)
+        } else {
+            None
+        };
+        let embed_tokens = ctx.upload_slice(&read_bf16(&files, "model.llm.embed.weight")?)?;
+        let embed_norm = ctx.upload_slice(&read_bf16(&files, "model.llm.embed_norm.weight")?)?;
+        let final_input_query =
+            ctx.upload_slice(&read_f32(&files, "model.llm.attn_res.output_query")?)?;
+        let final_norm = ctx.upload_slice(&read_bf16(&files, "model.llm.norm.weight")?)?;
+        let lm_raw = read_bf16(&files, "model.llm.unembed.weight")?;
+        let unpadded = text.unpadded_vocab();
+        let lm_head = ExactLmHead::from_bf16(
+            ctx,
+            &lm_raw[..unpadded * text.hidden_size],
+            unpadded,
+            text.hidden_size,
+        )?;
+        let dspark = match &config.mtp_config {
+            Some(mtp) if files.has("mtp.mask_embed") || files.has("model.mtp.mask_embed") => {
+                Some(load_dspark_weights(ctx, mtp, &files, &lm_raw)?)
+            }
+            _ => None,
+        };
+        Ok(Self {
+            config,
+            embed_tokens,
+            embed_norm,
+            layers,
+            message_queries,
+            final_input_query,
+            final_norm,
+            lm_head,
+            dspark,
+            mean_dfloat11_bpw: bpw_sum / bpw_count.max(1) as f64,
+        })
     }
 
     pub fn from_host(ctx: &MetalContext, host: &HostModel) -> Result<Self, Error> {
@@ -383,13 +554,10 @@ impl ModelWeights {
 
         for layer in &host.layers {
             let uploaded = upload_layer(ctx, text, layer)?;
-            bpw_sum += uploaded.attn.q_proj.bits_per_weight
-                + uploaded.attn.k_proj.bits_per_weight
-                + uploaded.attn.v_proj.bits_per_weight
-                + uploaded.attn.r_proj.bits_per_weight
-                + uploaded.attn.gate_proj.bits_per_weight
+            bpw_sum += uploaded.attn.qrgs_proj.bits_per_weight
+                + uploaded.attn.kv_proj.bits_per_weight
                 + uploaded.attn.o_proj.bits_per_weight;
-            bpw_count += 6;
+            bpw_count += 3;
             layers.push(uploaded);
         }
         let message_queries = host
@@ -424,40 +592,35 @@ fn upload_layer(
     let r_dim = text.num_attention_heads * text.d_rel;
     let hidden = text.hidden_size;
 
+    let mut qrgs = Vec::with_capacity((2 * q_dim + r_dim + text.num_attention_heads) * hidden);
+    qrgs.extend_from_slice(&layer.q_proj);
+    qrgs.extend_from_slice(&layer.gate_proj);
+    qrgs.extend_from_slice(&layer.r_proj);
+    qrgs.extend_from_slice(&layer.sink_proj);
+
+    let mut kv = Vec::with_capacity(2 * kv_dim * hidden);
+    kv.extend_from_slice(&layer.k_proj);
+    kv.extend_from_slice(&layer.v_proj);
+
+    let rel_t = transpose_u16(&layer.rel_proj, text.d_rel, text.rel_extent);
     let attn = AttentionWeights {
-        q_proj: DenseProjection::from_bf16(ctx, &layer.q_proj, q_dim, hidden)?,
-        k_proj: DenseProjection::from_bf16(ctx, &layer.k_proj, kv_dim, hidden)?,
-        v_proj: DenseProjection::from_bf16(ctx, &layer.v_proj, kv_dim, hidden)?,
-        r_proj: DenseProjection::from_bf16(ctx, &layer.r_proj, r_dim, hidden)?,
-        gate_proj: DenseProjection::from_bf16(ctx, &layer.gate_proj, q_dim, hidden)?,
+        qrgs_proj: DenseProjection::from_bf16(
+            ctx,
+            &qrgs,
+            2 * q_dim + r_dim + text.num_attention_heads,
+            hidden,
+        )?,
+        kv_proj: DenseProjection::from_bf16(ctx, &kv, 2 * kv_dim, hidden)?,
         o_proj: DenseProjection::from_bf16(ctx, &layer.o_proj, hidden, q_dim)?,
-        sink_proj: ctx.upload_slice(&layer.sink_proj)?,
         q_scale: ctx.upload_slice(&layer.q_scale)?,
         rel_scale: ctx.upload_slice(&layer.rel_scale)?,
-        rel_proj: ctx.upload_slice(&layer.rel_proj)?,
+        rel_proj: ctx.upload_slice(&rel_t)?,
         k_sconv: upload_conv(ctx, &layer.k_sconv_static, layer.k_sconv_proj.as_deref())?,
         v_sconv: upload_conv(ctx, &layer.v_sconv_static, layer.v_sconv_proj.as_deref())?,
     };
-    let norms = if layer.is_sliding {
-        LayerNorms::Sliding {
-            input: ctx.upload_slice(&layer.q_norm)?,
-            post_attn: ctx.upload_slice(&layer.post_attn_norm)?,
-        }
-    } else {
-        LayerNorms::Global {
-            q_input: ctx.upload_slice(&layer.q_norm)?,
-            k_input: ctx.upload_slice(&layer.k_norm)?,
-            v_input: ctx.upload_slice(&layer.v_norm)?,
-            post_attn: ctx.upload_slice(&layer.post_attn_norm)?,
-        }
-    };
+    let norms = upload_norms(ctx, layer)?;
     let controllers = match &layer.controllers {
-        Some(ctrls) => Some([
-            upload_controller(ctx, &ctrls[0])?,
-            upload_controller(ctx, &ctrls[1])?,
-            upload_controller(ctx, &ctrls[2])?,
-            upload_controller(ctx, &ctrls[3])?,
-        ]),
+        Some(ctrls) => Some(upload_layer_controllers(ctx, layer, ctrls, hidden)?),
         None => None,
     };
     Ok(LayerWeights {
@@ -482,6 +645,41 @@ fn upload_layer(
     })
 }
 
+fn upload_norms(ctx: &MetalContext, layer: &HostLayer) -> Result<LayerNorms, Error> {
+    if layer.is_sliding {
+        return Ok(LayerNorms::Sliding {
+            input: ctx.upload_slice(&layer.q_norm)?,
+            post_attn: ctx.upload_slice(&layer.post_attn_norm)?,
+        });
+    }
+    Ok(LayerNorms::Global {
+        q_input: ctx.upload_slice(&layer.q_norm)?,
+        k_input: ctx.upload_slice(&layer.k_norm)?,
+        v_input: ctx.upload_slice(&layer.v_norm)?,
+        post_attn: ctx.upload_slice(&layer.post_attn_norm)?,
+    })
+}
+
+fn transpose_u16(matrix: &[u16], rows: usize, cols: usize) -> Vec<u16> {
+    let mut out = vec![0u16; rows * cols];
+    for row in 0..rows {
+        for col in 0..cols {
+            out[col * rows + row] = matrix[row * cols + col];
+        }
+    }
+    out
+}
+
+pub(crate) fn interleave_chunks(left: &[u8], right: &[u8], chunk: usize) -> Vec<u8> {
+    assert_eq!(left.len(), right.len());
+    let mut out = Vec::with_capacity(left.len() * 2);
+    for (lc, rc) in left.chunks_exact(chunk).zip(right.chunks_exact(chunk)) {
+        out.extend_from_slice(lc);
+        out.extend_from_slice(rc);
+    }
+    out
+}
+
 fn upload_conv(
     ctx: &MetalContext,
     static_w: &[u16],
@@ -498,14 +696,48 @@ fn upload_conv(
     }
 }
 
+fn upload_layer_controllers(
+    ctx: &MetalContext,
+    layer: &HostLayer,
+    ctrls: &[HostController; 4],
+    hidden: usize,
+) -> Result<LayerControllers, Error> {
+    let rank = ctrls[0].1.len() / hidden;
+    let mut down = Vec::with_capacity(3 * ctrls[0].0.len());
+    let mut forget = Vec::with_capacity(3 * rank * hidden);
+    let mut gain = Vec::with_capacity(3 * rank * hidden);
+    for ctrl in &ctrls[0..3] {
+        down.extend_from_slice(&ctrl.0);
+        forget.extend_from_slice(&transpose_u16(&ctrl.1, hidden, rank));
+        gain.extend_from_slice(&transpose_u16(&ctrl.2, hidden, rank));
+    }
+    let mut qkv_gamma = Vec::with_capacity(3 * hidden);
+    qkv_gamma.extend_from_slice(&layer.q_norm);
+    qkv_gamma.extend_from_slice(&layer.k_norm);
+    qkv_gamma.extend_from_slice(&layer.v_norm);
+    Ok(LayerControllers {
+        qkv: MessageControllerWeights {
+            down_weight: ctx.upload_slice(&down)?,
+            forget_weight: ctx.upload_slice(&forget)?,
+            gain_weight: ctx.upload_slice(&gain)?,
+        },
+        qkv_gamma: ctx.upload_slice(&qkv_gamma)?,
+        mlp: upload_controller(ctx, &ctrls[3], hidden)?,
+    })
+}
+
 fn upload_controller(
     ctx: &MetalContext,
     ctrl: &(Vec<u16>, Vec<u16>, Vec<u16>),
+    hidden: usize,
 ) -> Result<MessageControllerWeights, Error> {
+    let rank = ctrl.1.len() / hidden;
+    let forget_t = transpose_u16(&ctrl.1, hidden, rank);
+    let gain_t = transpose_u16(&ctrl.2, hidden, rank);
     Ok(MessageControllerWeights {
         down_weight: ctx.upload_slice(&ctrl.0)?,
-        forget_weight: ctx.upload_slice(&ctrl.1)?,
-        gain_weight: ctx.upload_slice(&ctrl.2)?,
+        forget_weight: ctx.upload_slice(&forget_t)?,
+        gain_weight: ctx.upload_slice(&gain_t)?,
     })
 }
 
@@ -522,11 +754,9 @@ fn upload_experts(ctx: &MetalContext, experts: &HostExperts) -> Result<ExpertWei
             s_down,
             gs_down,
         } => Ok(ExpertWeights::Nvfp4 {
-            w_gate: ctx.upload_slice(w_gate)?,
-            s_gate: ctx.upload_slice(s_gate)?,
+            w_gate_up: ctx.upload_slice(&interleave_chunks(w_gate, w_up, 8))?,
+            s_gate_up: ctx.upload_slice(&interleave_chunks(s_gate, s_up, 1))?,
             gs_gate: ctx.upload_slice(gs_gate)?,
-            w_up: ctx.upload_slice(w_up)?,
-            s_up: ctx.upload_slice(s_up)?,
             gs_up: ctx.upload_slice(gs_up)?,
             w_down: ctx.upload_slice(w_down)?,
             s_down: ctx.upload_slice(s_down)?,
@@ -540,10 +770,8 @@ fn upload_experts(ctx: &MetalContext, experts: &HostExperts) -> Result<ExpertWei
             w_down,
             s_down,
         } => Ok(ExpertWeights::Mxfp8 {
-            w_gate: ctx.upload_slice(w_gate)?,
-            s_gate: ctx.upload_slice(s_gate)?,
-            w_up: ctx.upload_slice(w_up)?,
-            s_up: ctx.upload_slice(s_up)?,
+            w_gate_up: ctx.upload_slice(&interleave_chunks(w_gate, w_up, 8))?,
+            s_gate_up: ctx.upload_slice(&interleave_chunks(s_gate, s_up, 1))?,
             w_down: ctx.upload_slice(w_down)?,
             s_down: ctx.upload_slice(s_down)?,
         }),
@@ -590,35 +818,6 @@ fn read_f32(files: &CheckpointFiles, name: &str) -> Result<Vec<f32>, Error> {
             "{name}: unexpected dtype {other}"
         ))),
     }
-}
-
-fn extract_host_model(config: &ModelConfig, files: &CheckpointFiles) -> Result<HostModel, Error> {
-    let text = &config.text_config;
-    let embed_tokens = read_bf16(files, "model.llm.embed.weight")?;
-    let embed_norm = read_bf16(files, "model.llm.embed_norm.weight")?;
-    let final_norm = read_bf16(files, "model.llm.norm.weight")?;
-    let lm_head = read_bf16(files, "model.llm.unembed.weight")?;
-    let final_input_query = read_f32(files, "model.llm.attn_res.output_query")?;
-
-    let message_queries = if text.loop_config.is_some() {
-        Some(load_message_queries(files, text.hidden_size)?)
-    } else {
-        None
-    };
-    let mut layers = Vec::with_capacity(text.num_hidden_layers);
-    for layer_idx in 0..text.num_hidden_layers {
-        layers.push(load_checkpoint_layer(files, text, layer_idx)?);
-    }
-    Ok(HostModel {
-        config: config.clone(),
-        embed_tokens,
-        embed_norm,
-        layers,
-        message_queries,
-        final_input_query,
-        final_norm,
-        lm_head,
-    })
 }
 
 fn load_message_queries(files: &CheckpointFiles, width: usize) -> Result<Vec<f32>, Error> {
@@ -758,8 +957,10 @@ fn load_checkpoint_experts(
     let (_, s13_bytes) = files.tensor(&format!("{w13_key}_scale"))?;
     let (_, w2_bytes) = files.tensor(&w2_key)?;
     let (_, s2_bytes) = files.tensor(&format!("{w2_key}_scale"))?;
-    let (w_gate, w_up) = split_gate_up_bytes(w13_bytes, text.n_routed_experts);
-    let (s_gate, s_up) = split_gate_up_bytes(s13_bytes, text.n_routed_experts);
+    let (w_gate, w_up) =
+        split_gate_up_bytes(w13_bytes, text.n_routed_experts, text.intermediate_size);
+    let (s_gate, s_up) =
+        split_gate_up_bytes(s13_bytes, text.n_routed_experts, text.intermediate_size);
 
     if has_amax {
         let gs13 = load_outer_scale(files, &w13_key, text.n_routed_experts)?;
@@ -803,15 +1004,20 @@ fn load_outer_scale(
     Ok(scales)
 }
 
-fn split_gate_up_bytes(w13: &[u8], num_experts: usize) -> (Vec<u8>, Vec<u8>) {
+fn split_gate_up_bytes(w13: &[u8], num_experts: usize, intermediate: usize) -> (Vec<u8>, Vec<u8>) {
     let expert_bytes = w13.len() / num_experts;
+    let row_bytes = expert_bytes / (2 * intermediate);
     let half = expert_bytes / 2;
     let mut gate = Vec::with_capacity(num_experts * half);
     let mut up = Vec::with_capacity(num_experts * half);
     for expert in 0..num_experts {
         let base = expert * expert_bytes;
-        gate.extend_from_slice(&w13[base..base + half]);
-        up.extend_from_slice(&w13[base + half..base + expert_bytes]);
+        for row in 0..intermediate {
+            let gate_off = base + (2 * row) * row_bytes;
+            let up_off = gate_off + row_bytes;
+            gate.extend_from_slice(&w13[gate_off..gate_off + row_bytes]);
+            up.extend_from_slice(&w13[up_off..up_off + row_bytes]);
+        }
     }
     (gate, up)
 }

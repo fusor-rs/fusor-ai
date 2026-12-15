@@ -6,8 +6,7 @@
 use crate::Error;
 use crate::cache::ModelCache;
 use crate::config::{LoopConfig, TextConfig};
-use crate::engine::arena::build_expert_csr;
-use crate::engine::ops::{self, ConvDispatch, DenseMode, LayerRunArgs, SequenceMode};
+use crate::engine::ops::{self, ConvDispatch, ConvResidual, LayerRunArgs, SequenceMode};
 use crate::engine::{Engine, ForwardOutput, ForwardRequest};
 use crate::float16::{bf16_to_f32, f32_to_bf16};
 use std::collections::HashMap;
@@ -26,8 +25,8 @@ impl ChunkState {
     fn begin_next_pass(&mut self) {
         let start = self.prelude_blocks.len() + 1;
         let mut next_bank = Vec::with_capacity(self.blocks.len().saturating_sub(start) + 1);
-        for blk in start..self.blocks.len() {
-            next_bank.push(self.blocks[blk].clone());
+        if start < self.blocks.len() {
+            next_bank.extend(self.blocks[start..].iter().cloned());
         }
         next_bank.push(self.cur_x.clone());
         self.bank = next_bank;
@@ -79,11 +78,14 @@ impl Engine {
         let chunk_size = micro_chunk
             .max(1)
             .min(self.arena.max_batch / looped.num_passes.max(1));
-        if chunk_size == 0 || tokens.len() < chunk_size * looped.num_passes {
+        let needs_interior_taps = capture_visits
+            .iter()
+            .any(|&visit| visit < text.layer_visits().len());
+        if needs_interior_taps || chunk_size == 0 || tokens.len() < chunk_size * looped.num_passes {
             return self.prefill_sequential(
                 tokens,
                 cache,
-                micro_chunk.min(self.arena.max_batch),
+                micro_chunk.max(1).min(self.arena.max_batch),
                 capture_visits,
             );
         }
@@ -236,16 +238,10 @@ impl Engine {
         cache: &mut ModelCache,
     ) -> Result<f64, Error> {
         let total_m: usize = active.iter().map(|&(c_idx, _)| chunks[c_idx].len).sum();
-        let dense_mode = if total_m <= 8 {
-            DenseMode::Bf16Gemv
-        } else {
-            DenseMode::Bf16Tiled
-        };
-
         let packed_attn = self.wavefront_pack_attn_inputs(layer_idx, active, chunks, total_m)?;
         let mut gpu_s = packed_attn.gpu_seconds;
         let (qkvrsg, proj_gpu) =
-            self.wavefront_shared_qkvrsg(layer_idx, total_m, dense_mode, &packed_attn.qkv)?;
+            self.wavefront_shared_qkvrsg(layer_idx, total_m, &packed_attn.qkv)?;
         gpu_s += proj_gpu;
 
         let (attn_out_all, attn_gpu) = self.wavefront_per_slice_attn(
@@ -256,8 +252,7 @@ impl Engine {
         )?;
         gpu_s += attn_gpu;
 
-        let (o_all, o_gpu) =
-            self.wavefront_shared_o_proj(layer_idx, total_m, dense_mode, &attn_out_all)?;
+        let (o_all, o_gpu) = self.wavefront_shared_o_proj(layer_idx, total_m, &attn_out_all)?;
         gpu_s += o_gpu;
 
         let packed_mlp = self.wavefront_pack_mlp_inputs(
@@ -307,7 +302,7 @@ impl Engine {
             }
             let num_blocks = state.blocks.len();
             let row_elems = m_rows * hidden;
-            self.stage_cur_into_blocks(m_rows, num_blocks);
+            let is_sliding = self.weights.layers[layer_idx].is_sliding;
             let mut batch = self.ctx.begin_batch()?;
             ops::encode_attn_input_norm(
                 &self.ctx,
@@ -318,11 +313,16 @@ impl Engine {
             );
             gpu_s += batch.commit_and_wait()?;
             let dst = cursor * hidden..(cursor + m_rows) * hidden;
-            packed_q[dst.clone()]
-                .copy_from_slice(&self.arena.q_normed.as_slice::<u16>()[..row_elems]);
-            packed_k[dst.clone()]
-                .copy_from_slice(&self.arena.k_normed.as_slice::<u16>()[..row_elems]);
-            packed_v[dst].copy_from_slice(&self.arena.v_normed.as_slice::<u16>()[..row_elems]);
+            let q_slice = &self.arena.q_normed.as_slice::<u16>()[..row_elems];
+            packed_q[dst.clone()].copy_from_slice(q_slice);
+            if is_sliding && !has_messages {
+                packed_k[dst.clone()].copy_from_slice(q_slice);
+                packed_v[dst].copy_from_slice(q_slice);
+            } else {
+                packed_k[dst.clone()]
+                    .copy_from_slice(&self.arena.k_normed.as_slice::<u16>()[..row_elems]);
+                packed_v[dst].copy_from_slice(&self.arena.v_normed.as_slice::<u16>()[..row_elems]);
+            }
             spans.push(SliceSpan {
                 chunk_idx,
                 pass,
@@ -342,7 +342,6 @@ impl Engine {
         &mut self,
         layer_idx: usize,
         total_m: usize,
-        dense_mode: DenseMode,
         packed_qkv: &[Vec<u16>; 3],
     ) -> Result<(PackedQkvrsg, f64), Error> {
         let hidden = self.arena.hidden;
@@ -358,7 +357,7 @@ impl Engine {
             &mut batch,
             (text, &self.weights.layers[layer_idx]),
             &self.arena,
-            (total_m, dense_mode),
+            (total_m, false),
         );
         let gpu_s = batch.commit_and_wait()?;
         let packed = PackedQkvrsg {
@@ -404,6 +403,14 @@ impl Engine {
                 has_pos_buf: false,
             };
             let mut batch = self.ctx.begin_batch()?;
+            ops::encode_dyn_conv_projections(
+                &self.ctx,
+                &mut batch,
+                (&text, &self.weights.layers[layer_idx]),
+                &self.arena,
+                span.rows,
+            );
+            batch.memory_barrier();
             ops::encode_conv_kv_and_flash_attn(
                 &self.ctx,
                 &mut batch,
@@ -472,7 +479,6 @@ impl Engine {
         &mut self,
         layer_idx: usize,
         total_m: usize,
-        dense_mode: DenseMode,
         attn_out_all: &[u16],
     ) -> Result<(Vec<u16>, f64), Error> {
         self.arena.attn_out.as_slice_mut::<u16>()[..total_m * self.arena.q_dim]
@@ -487,7 +493,7 @@ impl Engine {
                 &self.arena.o_out,
                 &self.arena.dummy_f32,
             ),
-            (total_m, dense_mode),
+            total_m,
         );
         let gpu_s = batch.commit_and_wait()?;
         let o_all = self.arena.o_out.as_slice::<u16>()[..total_m * self.arena.hidden].to_vec();
@@ -564,9 +570,7 @@ impl Engine {
         }
         let num_blocks = chunk.blocks.len();
         self.load_blocks_into_arena(&chunk.blocks, span.rows);
-        self.arena.blocks_f32.as_slice_mut::<f32>()
-            [num_blocks * row_elems..(num_blocks + 1) * row_elems]
-            .copy_from_slice(&residual);
+        self.arena.residual_f32.as_slice_mut::<f32>()[..row_elems].copy_from_slice(&residual);
         let args = LayerRunArgs {
             visit_idx,
             layer_idx,
@@ -613,8 +617,12 @@ impl Engine {
                 m_rows,
                 channels: self.arena.hidden,
                 use_tree: false,
-                add_residual: !is_boundary,
                 record_hist: false,
+                residual_op: if is_boundary {
+                    ConvResidual::None
+                } else {
+                    ConvResidual::AddFp32
+                },
             },
             &self.arena,
         );
@@ -629,28 +637,24 @@ impl Engine {
     ) -> Result<(Vec<u16>, f64), Error> {
         let hidden = self.arena.hidden;
         self.arena.mlp_normed.as_slice_mut::<u16>()[..total_m * hidden].copy_from_slice(packed_mlp);
-        let text = self.weights.config.text_config.clone();
+        let text = &self.weights.config.text_config;
 
-        let mut router_batch = self.ctx.begin_batch()?;
+        let mut batch = self.ctx.begin_batch()?;
         ops::encode_router(
             &self.ctx,
-            &mut router_batch,
-            (&text, &self.weights.layers[layer_idx]),
+            &mut batch,
+            (text, &self.weights.layers[layer_idx]),
             &self.arena,
             total_m,
         );
-        let mut gpu_s = router_batch.commit_and_wait()?;
-
-        let active_experts = build_expert_csr(&mut self.arena, total_m, text.n_routed_experts);
-        let mut moe_batch = self.ctx.begin_batch()?;
-        ops::encode_grouped_moe_only(
+        ops::encode_grouped_moe_indirect(
             &self.ctx,
-            &mut moe_batch,
-            (&text, &self.weights.layers[layer_idx]),
+            &mut batch,
+            (text, &self.weights.layers[layer_idx]),
             &self.arena,
-            (total_m, active_experts),
+            total_m,
         );
-        gpu_s += moe_batch.commit_and_wait()?;
+        let gpu_s = batch.commit_and_wait()?;
         let moe_all = self.arena.moe_out.as_slice::<u16>()[..total_m * hidden].to_vec();
         Ok((moe_all, gpu_s))
     }
@@ -698,8 +702,8 @@ impl Engine {
                     m_rows: span.rows,
                     channels: hidden,
                     use_tree: false,
-                    add_residual: true,
                     record_hist: false,
+                    residual_op: ConvResidual::AddBf16,
                 },
                 &self.arena,
             );

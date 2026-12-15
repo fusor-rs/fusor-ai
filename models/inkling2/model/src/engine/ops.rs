@@ -1,9 +1,10 @@
 use crate::cache::VisitCache;
 use crate::config::TextConfig;
-use crate::engine::arena::{Arena, FLASH_SPLITS};
+use crate::dfloat11::{GemvTarget, SplitTarget};
+use crate::engine::arena::{Arena, FLASH_ROWS, FLASH_THREADS, flash_split_count, flash_split_keys};
 use crate::gpu::params::{
     AttnResParams, CombineRoutesParams, CrossPassParams, DynShortConvParams, EmbedParams,
-    FlashAttnParams, FlashAttnSplitParams, GemmParams, GroupedMoeParams, MessageCtrlParams,
+    FlashAttnSplitParams, GemmParams, GroupedMoeParams, LoopBoundaryParams, MessageCtrlParams,
     QkvrPrepParams, RmsNormParams, RouterParams, ShortConvParams,
 };
 use crate::gpu::{CommandBatch, MetalBuffer, MetalContext};
@@ -13,16 +14,16 @@ use crate::weights::{
 };
 
 #[derive(Clone, Copy)]
-pub(crate) enum DenseMode {
-    Bf16Gemv,
-    Bf16Tiled,
-}
-
-#[derive(Clone, Copy)]
 pub(crate) enum SequenceMode {
     Linear,
     Tree,
     LinearSpeculative,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum BankNorm {
+    PreNormed,
+    Raw,
 }
 
 impl SequenceMode {
@@ -46,6 +47,14 @@ pub(crate) struct LayerRunArgs {
     pub has_pos_buf: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum ConvResidual {
+    None,
+    AddFp32,
+    AddBf16,
+    StageBoundary(u32),
+}
+
 pub(crate) struct ConvDispatch<'buf> {
     pub input: &'buf MetalBuffer,
     pub weight: &'buf MetalBuffer,
@@ -57,8 +66,8 @@ pub(crate) struct ConvDispatch<'buf> {
     pub m_rows: usize,
     pub channels: usize,
     pub use_tree: bool,
-    pub add_residual: bool,
     pub record_hist: bool,
+    pub residual_op: ConvResidual,
 }
 
 pub(crate) fn encode_embed(
@@ -85,14 +94,63 @@ pub(crate) fn encode_embed(
     batch.dispatch([m_rows as u32, 1, 1], [256, 1, 1]);
 }
 
+pub(crate) fn encode_loop_boundary(
+    ctx: &MetalContext,
+    batch: &mut CommandBatch<'_>,
+    arena: &Arena,
+    params: LoopBoundaryParams,
+) {
+    batch.set_pipeline(&ctx.pipelines().loop_boundary_transition);
+    batch.set_buffer(0, &arena.cur_f32, 0);
+    batch.set_buffer(1, &arena.cur_bf16, 0);
+    batch.set_buffer(2, &arena.blocks_f32, 0);
+    batch.set_buffer(3, &arena.prelude_f32, 0);
+    batch.set_buffer(4, &arena.prelude_blocks_f32, 0);
+    batch.set_buffer(5, &arena.bank_f32, 0);
+    batch.set_bytes(6, &params);
+    batch.dispatch([params.rows, 1, 1], [256, 1, 1]);
+}
+
+pub(crate) fn encode_capture_cur_bf16(
+    ctx: &MetalContext,
+    batch: &mut CommandBatch<'_>,
+    arena: &Arena,
+    slot: usize,
+    elems: usize,
+) {
+    let count = elems as u32;
+    let dst_off = slot * elems * size_of::<u16>();
+    batch.set_pipeline(&ctx.pipelines().copy_f32_to_bf16);
+    batch.set_buffer(0, &arena.cur_f32, 0);
+    batch.set_buffer(1, &arena.capture_bf16, dst_off);
+    batch.set_bytes(2, &count);
+    batch.dispatch([count.div_ceil(256), 1, 1], [256, 1, 1]);
+}
+
+pub(crate) fn encode_capture_final_bf16(
+    ctx: &MetalContext,
+    batch: &mut CommandBatch<'_>,
+    arena: &Arena,
+    slot: usize,
+    elems: usize,
+) {
+    let count = elems as u32;
+    let dst_off = slot * elems * size_of::<u16>();
+    batch.set_pipeline(&ctx.pipelines().copy_bf16);
+    batch.set_buffer(0, &arena.final_normed, 0);
+    batch.set_buffer(1, &arena.capture_bf16, dst_off);
+    batch.set_bytes(2, &count);
+    batch.dispatch([count.div_ceil(256), 1, 1], [256, 1, 1]);
+}
+
 pub(crate) fn encode_cross_pass(
     ctx: &MetalContext,
     batch: &mut CommandBatch<'_>,
     weights: &ModelWeights,
     arena: &Arena,
-    dims: (usize, usize, usize),
+    dims: (usize, usize, usize, BankNorm),
 ) {
-    let (layer_idx, m_rows, bank_len) = dims;
+    let (layer_idx, m_rows, bank_len, bank_norm) = dims;
     let text = &weights.config.text_config;
     let Some(looped) = &text.loop_config else {
         return;
@@ -101,11 +159,12 @@ pub(crate) fn encode_cross_pass(
         return;
     };
     let core_off = layer_idx - looped.core_start;
-    let query_bytes = core_off * 4 * text.hidden_size * std::mem::size_of::<f32>();
+    let query_bytes = core_off * 4 * text.hidden_size * size_of::<f32>();
     let params = CrossPassParams {
         rows: m_rows as u32,
         hidden_size: text.hidden_size as u32,
         bank_len: bank_len as u32,
+        bank_pre_normed: u32::from(matches!(bank_norm, BankNorm::PreNormed)),
         eps: text.rms_norm_eps,
     };
     batch.set_pipeline(&ctx.pipelines().fused_cross_pass_messages);
@@ -116,16 +175,28 @@ pub(crate) fn encode_cross_pass(
     batch.dispatch([m_rows as u32, 4, 1], [256, 1, 1]);
 }
 
-pub(crate) fn encode_attention_and_router(
+pub(crate) fn encode_layer_visit(
     ctx: &MetalContext,
     batch: &mut CommandBatch<'_>,
     model: (&TextConfig, &LayerWeights),
     state: (&Arena, &VisitCache),
-    run: (&LayerRunArgs, DenseMode),
+    args: &LayerRunArgs,
+) {
+    encode_layer_attn_half(ctx, batch, model, state, args);
+    encode_layer_mlp_half(ctx, batch, model, state, args);
+}
+
+fn encode_layer_attn_half(
+    ctx: &MetalContext,
+    batch: &mut CommandBatch<'_>,
+    model: (&TextConfig, &LayerWeights),
+    state: (&Arena, &VisitCache),
+    args: &LayerRunArgs,
 ) {
     let (text, layer) = model;
     let (arena, visit) = state;
-    let (args, dense_mode) = run;
+    let shared_qkv_norm = layer.is_sliding && !args.has_messages;
+
     encode_attn_input_norm(
         ctx,
         batch,
@@ -133,15 +204,33 @@ pub(crate) fn encode_attention_and_router(
         arena,
         (args.m_rows, args.num_blocks, args.has_messages),
     );
-    encode_qkvrsg_projections(ctx, batch, (text, layer), arena, (args.m_rows, dense_mode));
+    encode_qkvrsg_projections(
+        ctx,
+        batch,
+        (text, layer),
+        arena,
+        (args.m_rows, shared_qkv_norm),
+    );
+    encode_dyn_conv_projections(ctx, batch, (text, layer), arena, args.m_rows);
     encode_conv_kv_and_flash_attn(ctx, batch, (text, layer), (arena, visit), args);
     encode_dense(
         ctx,
         batch,
         &layer.attn.o_proj,
         (&arena.attn_out, &arena.o_out, &arena.dummy_f32),
-        (args.m_rows, dense_mode),
+        args.m_rows,
     );
+    encode_attn_post_conv(ctx, batch, layer, (arena, visit), args);
+}
+
+pub(crate) fn encode_attn_post_conv(
+    ctx: &MetalContext,
+    batch: &mut CommandBatch<'_>,
+    layer: &LayerWeights,
+    state: (&Arena, &VisitCache),
+    args: &LayerRunArgs,
+) {
+    let (arena, visit) = state;
     encode_short_conv(
         ctx,
         batch,
@@ -156,11 +245,89 @@ pub(crate) fn encode_attention_and_router(
             m_rows: args.m_rows,
             channels: arena.hidden,
             use_tree: args.mode.is_tree(),
-            add_residual: !layer.is_block_boundary,
             record_hist: args.mode.records_hist(),
+            residual_op: if layer.is_block_boundary {
+                ConvResidual::StageBoundary(args.num_blocks as u32)
+            } else {
+                ConvResidual::AddFp32
+            },
         },
         arena,
     );
+}
+
+fn encode_layer_mlp_half(
+    ctx: &MetalContext,
+    batch: &mut CommandBatch<'_>,
+    model: (&TextConfig, &LayerWeights),
+    state: (&Arena, &VisitCache),
+    args: &LayerRunArgs,
+) {
+    let (text, layer) = model;
+    let (arena, visit) = state;
+    let next_blocks = args.num_blocks + usize::from(layer.is_block_boundary);
+    encode_mlp_norm_only(ctx, batch, (text, layer), arena, (args, next_blocks));
+    encode_router(ctx, batch, (text, layer), arena, args.m_rows);
+    encode_grouped_moe_indirect(ctx, batch, (text, layer), arena, args.m_rows);
+    encode_mlp_post_conv(ctx, batch, layer, (arena, visit), args);
+}
+
+pub(crate) fn encode_mlp_post_conv(
+    ctx: &MetalContext,
+    batch: &mut CommandBatch<'_>,
+    layer: &LayerWeights,
+    state: (&Arena, &VisitCache),
+    args: &LayerRunArgs,
+) {
+    let (arena, visit) = state;
+    encode_short_conv(
+        ctx,
+        batch,
+        &ConvDispatch {
+            input: &arena.moe_out,
+            weight: &layer.mlp_sconv,
+            visit,
+            slot: 3,
+            residual: &arena.residual_f32,
+            out_bf16: &arena.attn_conv_bf16,
+            out_f32: &arena.cur_f32,
+            m_rows: args.m_rows,
+            channels: arena.hidden,
+            use_tree: args.mode.is_tree(),
+            record_hist: args.mode.records_hist(),
+            residual_op: ConvResidual::AddBf16,
+        },
+        arena,
+    );
+}
+
+fn rms_norm_params(text: &TextConfig, m_rows: usize) -> RmsNormParams {
+    RmsNormParams {
+        rows: m_rows as u32,
+        hidden_size: text.hidden_size as u32,
+        eps: text.rms_norm_eps,
+        in_f32: 1,
+    }
+}
+
+fn ctrl_params(
+    text: &TextConfig,
+    m_rows: usize,
+    streams: u32,
+    x_stride_streams: u32,
+) -> MessageCtrlParams {
+    let rank = text
+        .loop_config
+        .as_ref()
+        .map_or(0, |looped| looped.gate_rank);
+    MessageCtrlParams {
+        rows: m_rows as u32,
+        hidden_size: text.hidden_size as u32,
+        rank: rank as u32,
+        eps: text.rms_norm_eps,
+        streams,
+        x_stride_streams,
+    }
 }
 
 pub(crate) fn encode_attn_input_norm(
@@ -172,8 +339,7 @@ pub(crate) fn encode_attn_input_norm(
 ) {
     let (text, layer) = model;
     let (m_rows, num_blocks, has_messages) = dims;
-    let hidden = text.hidden_size;
-    let row_bytes_f32 = m_rows * hidden * std::mem::size_of::<f32>();
+    let row_bytes_f32 = m_rows * text.hidden_size * size_of::<f32>();
     let (q_src, q_off, k_src, k_off, v_src, v_off) = select_attn_sources(
         ctx,
         batch,
@@ -181,6 +347,27 @@ pub(crate) fn encode_attn_input_norm(
         arena,
         (m_rows, num_blocks, row_bytes_f32),
     );
+    let norm_p = rms_norm_params(text, m_rows);
+
+    if let LayerNorms::Sliding { input, .. } = &layer.norms
+        && !has_messages
+    {
+        encode_rmsnorm_f32(ctx, batch, (q_src, q_off, input, &arena.q_normed), norm_p);
+        return;
+    }
+
+    if let Some(controllers) = has_messages.then_some(layer.controllers.as_ref()).flatten() {
+        let params = ctrl_params(text, m_rows, 3, u32::from(!layer.is_sliding));
+        let outs = [&arena.q_normed, &arena.k_normed, &arena.v_normed];
+        encode_ctrl_batched(
+            (ctx, arena),
+            batch,
+            (q_src, q_off, &arena.msgs_f32, 0),
+            (&controllers.qkv, &controllers.qkv_gamma, outs),
+            params,
+        );
+        return;
+    }
 
     let (q_gamma, k_gamma, v_gamma) = match &layer.norms {
         LayerNorms::Sliding { input, .. } => (input, input, input),
@@ -191,24 +378,13 @@ pub(crate) fn encode_attn_input_norm(
             ..
         } => (q_input, k_input, v_input),
     };
-    let ctrls = has_messages.then_some(layer.controllers.as_ref()).flatten();
-    let rank = text
-        .loop_config
-        .as_ref()
-        .map_or(0, |looped| looped.gate_rank);
     let streams = [
-        (q_src, q_off, 0usize, q_gamma, &arena.q_normed),
-        (k_src, k_off, 1usize, k_gamma, &arena.k_normed),
-        (v_src, v_off, 2usize, v_gamma, &arena.v_normed),
+        (q_src, q_off, q_gamma, &arena.q_normed),
+        (k_src, k_off, k_gamma, &arena.k_normed),
+        (v_src, v_off, v_gamma, &arena.v_normed),
     ];
-    for (src, src_off, slot, gamma, dst) in streams {
-        encode_stream_norm(
-            ctx,
-            batch,
-            (src, src_off, &arena.msgs_f32, slot * row_bytes_f32),
-            (ctrls.map(|list| &list[slot]), gamma, dst),
-            (m_rows, hidden, rank, text.rms_norm_eps),
-        );
+    for stream in streams {
+        encode_rmsnorm_f32(ctx, batch, stream, norm_p);
     }
 }
 
@@ -236,11 +412,16 @@ fn select_attn_sources<'buf>(
     encode_attn_res(
         ctx,
         batch,
-        (&arena.blocks_f32, queries, &arena.attn_mixed_f32),
+        (
+            &arena.blocks_f32,
+            &arena.cur_f32,
+            queries,
+            &arena.attn_mixed_f32,
+        ),
         AttnResParams {
             rows: m_rows as u32,
             hidden_size: text.hidden_size as u32,
-            num_sources: (num_blocks + 1) as u32,
+            num_blocks: num_blocks as u32,
             num_queries: if layer.is_sliding { 1 } else { 3 },
             normalize_values: u32::from(text.attn_res_normalize_values),
             eps: text.rms_norm_eps,
@@ -267,104 +448,90 @@ fn select_attn_sources<'buf>(
     }
 }
 
-fn encode_stream_norm(
-    ctx: &MetalContext,
-    batch: &mut CommandBatch<'_>,
-    inputs: (&MetalBuffer, usize, &MetalBuffer, usize),
-    weights: (
-        Option<&MessageControllerWeights>,
-        &MetalBuffer,
-        &MetalBuffer,
-    ),
-    dims: (usize, usize, usize, f32),
-) {
-    let (src, src_off, msgs, msg_off) = inputs;
-    let (ctrl, gamma, dst) = weights;
-    let (m_rows, hidden, rank, eps) = dims;
-    if let Some(controller) = ctrl {
-        encode_ctrl_rmsnorm(
-            ctx,
-            batch,
-            (src, src_off, msgs, msg_off),
-            (controller, gamma, dst),
-            MessageCtrlParams {
-                rows: m_rows as u32,
-                hidden_size: hidden as u32,
-                rank: rank as u32,
-                eps,
-            },
-        );
-    } else {
-        encode_rmsnorm_f32(
-            ctx,
-            batch,
-            (src, src_off, gamma, dst),
-            RmsNormParams {
-                rows: m_rows as u32,
-                hidden_size: hidden as u32,
-                eps,
-                in_f32: 1,
-            },
-        );
-    }
-}
-
 pub(crate) fn encode_qkvrsg_projections(
     ctx: &MetalContext,
     batch: &mut CommandBatch<'_>,
     model: (&TextConfig, &LayerWeights),
     arena: &Arena,
-    run: (usize, DenseMode),
+    run: (usize, bool),
+) {
+    let (_text, layer) = model;
+    let (m_rows, shared_qkv_norm) = run;
+    let q_dim = arena.q_dim as u32;
+    let r_dim = arena.r_dim as u32;
+    let kv_dim = arena.kv_dim as u32;
+
+    layer.attn.qrgs_proj.encode_split(
+        ctx,
+        batch,
+        &SplitTarget {
+            in0: &arena.q_normed,
+            in1: &arena.q_normed,
+            outs: [&arena.q_buf, &arena.gate_buf, &arena.r_buf, &arena.sinks],
+            dummy_f32: &arena.dummy_f32,
+            rows: m_rows,
+            splits: [q_dim, 2 * q_dim, 2 * q_dim + r_dim],
+            in_split_row: 0,
+            write_f32: false,
+        },
+    );
+
+    let (k_in, v_in, in_split) = if shared_qkv_norm {
+        (&arena.q_normed, &arena.q_normed, 0)
+    } else {
+        (&arena.k_normed, &arena.v_normed, kv_dim)
+    };
+    layer.attn.kv_proj.encode_split(
+        ctx,
+        batch,
+        &SplitTarget {
+            in0: k_in,
+            in1: v_in,
+            outs: [&arena.k_raw, &arena.v_raw, &arena.v_raw, &arena.v_raw],
+            dummy_f32: &arena.dummy_f32,
+            rows: m_rows,
+            splits: [kv_dim, 2 * kv_dim, 2 * kv_dim],
+            in_split_row: in_split,
+            write_f32: false,
+        },
+    );
+}
+
+pub(crate) fn encode_dyn_conv_projections(
+    ctx: &MetalContext,
+    batch: &mut CommandBatch<'_>,
+    model: (&TextConfig, &LayerWeights),
+    arena: &Arena,
+    m_rows: usize,
 ) {
     let (text, layer) = model;
-    let (m_rows, mode) = run;
-    let attn = &layer.attn;
-    encode_dense(
-        ctx,
-        batch,
-        &attn.q_proj,
-        (&arena.q_normed, &arena.q_buf, &arena.dummy_f32),
-        (m_rows, mode),
-    );
-    encode_dense(
-        ctx,
-        batch,
-        &attn.k_proj,
-        (&arena.k_normed, &arena.k_raw, &arena.dummy_f32),
-        (m_rows, mode),
-    );
-    encode_dense(
-        ctx,
-        batch,
-        &attn.v_proj,
-        (&arena.v_normed, &arena.v_raw, &arena.dummy_f32),
-        (m_rows, mode),
-    );
-    encode_dense(
-        ctx,
-        batch,
-        &attn.r_proj,
-        (&arena.q_normed, &arena.r_buf, &arena.dummy_f32),
-        (m_rows, mode),
-    );
-    encode_dense(
-        ctx,
-        batch,
-        &attn.gate_proj,
-        (&arena.q_normed, &arena.gate_buf, &arena.dummy_f32),
-        (m_rows, mode),
-    );
-    encode_bf16_linear(
-        ctx,
-        batch,
-        (
-            &arena.q_normed,
-            &attn.sink_proj,
-            &arena.sinks,
-            &arena.dummy_f32,
-        ),
-        (m_rows, text.num_attention_heads, text.hidden_size),
-    );
+    let dyn_dim = text.num_key_value_heads * text.sconv_kernel_size;
+    if let ConvWeights::Dynamic { weight_proj, .. } = &layer.attn.k_sconv {
+        encode_bf16_linear(
+            ctx,
+            batch,
+            (
+                &arena.k_normed,
+                weight_proj,
+                &arena.dyn_k_w,
+                &arena.dummy_f32,
+            ),
+            (m_rows, dyn_dim, text.hidden_size),
+        );
+    }
+    if let ConvWeights::Dynamic { weight_proj, .. } = &layer.attn.v_sconv {
+        encode_bf16_linear(
+            ctx,
+            batch,
+            (
+                &arena.v_normed,
+                weight_proj,
+                &arena.dyn_v_w,
+                &arena.dummy_f32,
+            ),
+            (m_rows, dyn_dim, text.hidden_size),
+        );
+    }
 }
 
 pub(crate) fn encode_conv_kv_and_flash_attn(
@@ -382,7 +549,7 @@ pub(crate) fn encode_conv_kv_and_flash_attn(
         (
             &layer.attn.k_sconv,
             &arena.k_raw,
-            &arena.k_normed,
+            &arena.dyn_k_w,
             &arena.k_conv,
         ),
         (arena, visit, 0),
@@ -394,7 +561,7 @@ pub(crate) fn encode_conv_kv_and_flash_attn(
         (
             &layer.attn.v_sconv,
             &arena.v_raw,
-            &arena.v_normed,
+            &arena.dyn_v_w,
             &arena.v_conv,
         ),
         (arena, visit, 1),
@@ -467,58 +634,29 @@ fn encode_flash_attn(
     } else {
         0
     };
-    if args.prefix_len + args.m_rows >= 64 {
-        encode_flash_attn_split(
-            ctx,
-            batch,
-            (text, layer),
-            (arena, visit),
-            (args, ring_size, sliding_win),
-        );
-        return;
-    }
-    let flash = FlashAttnParams {
-        rows: args.m_rows as u32,
-        n_heads: text.num_attention_heads as u32,
-        n_kv: text.num_key_value_heads as u32,
-        head_dim: text.head_dim as u32,
-        d_rel: text.d_rel as u32,
-        rel_extent: text.rel_extent as u32,
-        sliding_win,
-        ring_size,
-        prefix_len: args.prefix_len as u32,
-        use_tree: u32::from(args.mode.is_tree()),
-        apply_gate: 1,
-        has_pos_buf: u32::from(args.has_pos_buf),
+    let total_est = args.prefix_len + args.m_rows;
+    let span_keys = if layer.is_sliding {
+        total_est.min(text.sliding_window_size + args.m_rows)
+    } else {
+        total_est
     };
-    batch.set_pipeline(&ctx.pipelines().flash_attn_relbias_sink);
-    batch.set_buffer(0, &arena.q_buf, 0);
-    batch.set_buffer(1, &arena.r_buf, 0);
-    batch.set_buffer(2, &arena.sinks, 0);
-    batch.set_buffer(3, &arena.gate_buf, 0);
-    batch.set_buffer(4, &layer.attn.rel_proj, 0);
-    batch.set_buffer(5, &visit.k_cache, 0);
-    batch.set_buffer(6, &visit.v_cache, 0);
-    batch.set_buffer(7, &arena.positions, 0);
-    batch.set_buffer(8, &arena.tree_masks, 0);
-    batch.set_buffer(9, &arena.attn_out, 0);
-    batch.set_bytes(10, &flash);
-    batch.dispatch(
-        [args.m_rows as u32, text.num_attention_heads as u32, 1],
-        [32, 1, 1],
+    let gqa = text.num_attention_heads / text.num_key_value_heads;
+    let row_blocks = (args.m_rows * gqa).div_ceil(FLASH_ROWS);
+    let split_keys = flash_split_keys(visit.capacity);
+    let num_splits = if total_est <= split_keys {
+        1
+    } else {
+        flash_split_count(span_keys, split_keys)
+    };
+    assert!(
+        text.head_dim % 32 == 0
+            && text.head_dim <= 128
+            && text.d_rel <= 32
+            && visit.capacity % 8 == 0,
+        "flash attention needs head_dim in 32..=128 step 32, d_rel <= 32 and a KV capacity \
+         divisible by 8"
     );
-}
 
-fn encode_flash_attn_split(
-    ctx: &MetalContext,
-    batch: &mut CommandBatch<'_>,
-    model: (&TextConfig, &LayerWeights),
-    state: (&Arena, &VisitCache),
-    run: (&LayerRunArgs, u32, u32),
-) {
-    let (text, layer) = model;
-    let (arena, visit) = state;
-    let (args, ring_size, sliding_win) = run;
     let split_p = FlashAttnSplitParams {
         rows: args.m_rows as u32,
         n_heads: text.num_attention_heads as u32,
@@ -532,49 +670,63 @@ fn encode_flash_attn_split(
         use_tree: u32::from(args.mode.is_tree()),
         apply_gate: 1,
         has_pos_buf: u32::from(args.has_pos_buf),
-        num_splits: FLASH_SPLITS as u32,
+        num_splits,
+        kv_capacity: visit.capacity as u32,
+        split_keys: split_keys as u32,
     };
-    batch.set_pipeline(&ctx.pipelines().flash_attn_relbias_sink_split);
+    encode_flash_split_stage(
+        ctx,
+        batch,
+        (layer, arena, visit),
+        &split_p,
+        row_blocks as u32,
+    );
+    if num_splits > 1 {
+        encode_flash_merge_stage(ctx, batch, arena, &split_p);
+    }
+}
+
+fn encode_flash_split_stage(
+    ctx: &MetalContext,
+    batch: &mut CommandBatch<'_>,
+    bufs: (&LayerWeights, &Arena, &VisitCache),
+    split_p: &FlashAttnSplitParams,
+    row_blocks: u32,
+) {
+    let (layer, arena, visit) = bufs;
+    batch.set_pipeline(&ctx.pipelines().gqa_flash_attn_split);
     batch.set_buffer(0, &arena.q_buf, 0);
     batch.set_buffer(1, &arena.r_buf, 0);
-    batch.set_buffer(2, &arena.sinks, 0);
-    batch.set_buffer(3, &layer.attn.rel_proj, 0);
-    batch.set_buffer(4, &visit.k_cache, 0);
-    batch.set_buffer(5, &visit.v_cache, 0);
-    batch.set_buffer(6, &arena.positions, 0);
-    batch.set_buffer(7, &arena.tree_masks, 0);
-    batch.set_buffer(8, &arena.flash_partials, 0);
-    batch.set_bytes(9, &split_p);
+    batch.set_buffer(2, &layer.attn.rel_proj, 0);
+    batch.set_buffer(3, &visit.k_cache, 0);
+    batch.set_buffer(4, &visit.v_cache, 0);
+    batch.set_buffer(5, &arena.positions, 0);
+    batch.set_buffer(6, &arena.tree_masks, 0);
+    batch.set_buffer(7, &arena.flash_partials, 0);
+    batch.set_bytes(8, split_p);
+    batch.set_buffer(9, &arena.sinks, 0);
+    batch.set_buffer(10, &arena.gate_buf, 0);
+    batch.set_buffer(11, &arena.attn_out, 0);
     batch.dispatch(
-        [
-            args.m_rows as u32,
-            text.num_attention_heads as u32,
-            FLASH_SPLITS as u32,
-        ],
-        [32, 1, 1],
-    );
-
-    batch.set_pipeline(&ctx.pipelines().flash_attn_relbias_sink_merge);
-    batch.set_buffer(0, &arena.flash_partials, 0);
-    batch.set_buffer(1, &arena.gate_buf, 0);
-    batch.set_buffer(2, &arena.attn_out, 0);
-    batch.set_bytes(3, &split_p);
-    batch.dispatch(
-        [args.m_rows as u32, text.num_attention_heads as u32, 1],
-        [32, 1, 1],
+        [row_blocks, split_p.n_kv, split_p.num_splits],
+        [FLASH_THREADS, 1, 1],
     );
 }
 
-pub(crate) fn encode_mlp_prep_and_router(
+fn encode_flash_merge_stage(
     ctx: &MetalContext,
     batch: &mut CommandBatch<'_>,
-    model: (&TextConfig, &LayerWeights),
     arena: &Arena,
-    run: (&LayerRunArgs, usize),
+    split_p: &FlashAttnSplitParams,
 ) {
-    let (args, next_blocks) = run;
-    encode_mlp_norm_only(ctx, batch, model, arena, (args, next_blocks));
-    encode_router(ctx, batch, model, arena, args.m_rows);
+    batch.set_pipeline(&ctx.pipelines().flash_attn_relbias_sink_merge);
+    batch.set_buffer(0, &arena.flash_partials, 0);
+    batch.set_buffer(1, &arena.sinks, 0);
+    batch.set_buffer(2, &arena.gate_buf, 0);
+    batch.set_buffer(3, &arena.positions, 0);
+    batch.set_buffer(4, &arena.attn_out, 0);
+    batch.set_bytes(5, split_p);
+    batch.dispatch([split_p.rows, split_p.n_heads, 1], [32, 1, 1]);
 }
 
 pub(crate) fn encode_mlp_norm_only(
@@ -586,24 +738,25 @@ pub(crate) fn encode_mlp_norm_only(
 ) {
     let (text, layer) = model;
     let (args, next_blocks) = run;
-    let hidden = text.hidden_size;
     encode_attn_res(
         ctx,
         batch,
         (
             &arena.blocks_f32,
+            &arena.residual_f32,
             &layer.mlp_res_query,
             &arena.mlp_mixed_f32,
         ),
         AttnResParams {
             rows: args.m_rows as u32,
-            hidden_size: hidden as u32,
-            num_sources: (next_blocks + 1) as u32,
+            hidden_size: text.hidden_size as u32,
+            num_blocks: next_blocks as u32,
             num_queries: 1,
             normalize_values: u32::from(text.attn_res_normalize_values),
             eps: text.rms_norm_eps,
         },
     );
+
     let post_gamma = match &layer.norms {
         LayerNorms::Sliding { post_attn, .. } | LayerNorms::Global { post_attn, .. } => post_attn,
     };
@@ -612,35 +765,43 @@ pub(crate) fn encode_mlp_norm_only(
         .then_some(layer.controllers.as_ref())
         .flatten();
     if let Some(controllers) = ctrls {
-        let row_bytes_f32 = args.m_rows * hidden * std::mem::size_of::<f32>();
-        let rank = text
-            .loop_config
-            .as_ref()
-            .map_or(0, |looped| looped.gate_rank);
-        encode_ctrl_rmsnorm(
-            ctx,
+        let row_bytes_f32 = args.m_rows * text.hidden_size * size_of::<f32>();
+        let outs = [&arena.mlp_normed, &arena.mlp_normed, &arena.mlp_normed];
+        encode_ctrl_batched(
+            (ctx, arena),
             batch,
             (&arena.mlp_mixed_f32, 0, &arena.msgs_f32, 3 * row_bytes_f32),
-            (&controllers[3], post_gamma, &arena.mlp_normed),
-            MessageCtrlParams {
-                rows: args.m_rows as u32,
-                hidden_size: hidden as u32,
-                rank: rank as u32,
-                eps: text.rms_norm_eps,
-            },
+            (&controllers.mlp, post_gamma, outs),
+            ctrl_params(text, args.m_rows, 1, 0),
         );
     } else {
         encode_rmsnorm_f32(
             ctx,
             batch,
             (&arena.mlp_mixed_f32, 0, post_gamma, &arena.mlp_normed),
-            RmsNormParams {
-                rows: args.m_rows as u32,
-                hidden_size: hidden as u32,
-                eps: text.rms_norm_eps,
-                in_f32: 1,
-            },
+            rms_norm_params(text, args.m_rows),
         );
+    }
+}
+
+fn has_hot_tc(text: &TextConfig, m_rows: usize) -> bool {
+    m_rows >= 9 && text.hidden_size.is_multiple_of(64) && text.intermediate_size.is_multiple_of(64)
+}
+
+fn router_params(text: &TextConfig, m_rows: usize) -> RouterParams {
+    RouterParams {
+        rows: m_rows as u32,
+        hidden_size: text.hidden_size as u32,
+        num_experts: text.n_routed_experts as u32,
+        top_k: text.num_experts_per_tok as u32,
+        route_scale: text.route_scale,
+        w13_tgs: (text.intermediate_size as u32).div_ceil(16),
+        down_tgs: (text.hidden_size as u32).div_ceil(16),
+        hot_min_tokens: if has_hot_tc(text, m_rows) {
+            9
+        } else {
+            u32::MAX
+        },
     }
 }
 
@@ -652,90 +813,104 @@ pub(crate) fn encode_router(
     m_rows: usize,
 ) {
     let (text, layer) = model;
-    let params = RouterParams {
-        rows: m_rows as u32,
-        hidden_size: text.hidden_size as u32,
-        num_experts: text.n_routed_experts as u32,
-        top_k: text.num_experts_per_tok as u32,
-        route_scale: text.route_scale,
-    };
-    batch.set_pipeline(&ctx.pipelines().fused_moe_router);
+    let params = router_params(text, m_rows);
+    batch.set_pipeline(&ctx.pipelines().moe_router_logits);
     batch.set_buffer(0, &arena.mlp_normed, 0);
     batch.set_buffer(1, &layer.moe.gate_weight, 0);
     batch.set_buffer(2, &layer.moe.e_score_correction_bias, 0);
-    batch.set_buffer(3, &arena.router_indices, 0);
-    batch.set_buffer(4, &arena.router_weights, 0);
+    batch.set_buffer(3, &arena.router.scores, 0);
+    batch.set_buffer(4, &arena.router.biased, 0);
     batch.set_bytes(5, &params);
-    batch.dispatch([m_rows as u32, 1, 1], [256, 1, 1]);
-}
-
-pub(crate) fn encode_grouped_moe_and_sconv(
-    ctx: &MetalContext,
-    batch: &mut CommandBatch<'_>,
-    model: (&TextConfig, &LayerWeights),
-    state: (&Arena, &VisitCache),
-    run: (&LayerRunArgs, usize),
-) {
-    let (text, layer) = model;
-    let (arena, visit) = state;
-    let (args, active_experts) = run;
-    encode_grouped_moe_only(
-        ctx,
-        batch,
-        (text, layer),
-        arena,
-        (args.m_rows, active_experts),
-    );
-    encode_short_conv(
-        ctx,
-        batch,
-        &ConvDispatch {
-            input: &arena.moe_out,
-            weight: &layer.mlp_sconv,
-            visit,
-            slot: 3,
-            residual: &arena.residual_f32,
-            out_bf16: &arena.attn_conv_bf16,
-            out_f32: &arena.cur_f32,
-            m_rows: args.m_rows,
-            channels: arena.hidden,
-            use_tree: args.mode.is_tree(),
-            add_residual: true,
-            record_hist: args.mode.records_hist(),
-        },
-        arena,
+    batch.dispatch(
+        [(text.n_routed_experts as u32).div_ceil(2), 1, 1],
+        [64, 1, 1],
     );
 }
 
-pub(crate) fn encode_grouped_moe_only(
+pub(crate) fn encode_grouped_moe_indirect(
     ctx: &MetalContext,
     batch: &mut CommandBatch<'_>,
     model: (&TextConfig, &LayerWeights),
     arena: &Arena,
-    run: (usize, usize),
+    m_rows: usize,
 ) {
     let (text, layer) = model;
-    let (m_rows, active_experts) = run;
+    encode_moe_csr(ctx, batch, text, arena, m_rows);
+    batch.memory_barrier();
+    encode_moe_experts_only(ctx, batch, (text, layer), arena, m_rows);
+    encode_moe_combine_only(ctx, batch, text, arena, m_rows);
+}
+
+pub(crate) fn encode_moe_csr(
+    ctx: &MetalContext,
+    batch: &mut CommandBatch<'_>,
+    text: &TextConfig,
+    arena: &Arena,
+    m_rows: usize,
+) {
+    let params = router_params(text, m_rows);
+    batch.set_pipeline(&ctx.pipelines().moe_router_topk_csr);
+    batch.set_buffer(0, &arena.router.scores, 0);
+    batch.set_buffer(1, &arena.router.biased, 0);
+    batch.set_buffer(2, &arena.router.indices, 0);
+    batch.set_buffer(3, &arena.router.weights, 0);
+    batch.set_buffer(4, &arena.router.active_experts, 0);
+    batch.set_buffer(5, &arena.router.expert_offsets, 0);
+    batch.set_buffer(6, &arena.router.sorted_tokens, 0);
+    batch.set_buffer(7, &arena.router.sorted_routes, 0);
+    batch.set_buffer(8, &arena.router.indirect_args, 0);
+    batch.set_buffer(9, &arena.router.hot_active_experts, 0);
+    batch.set_buffer(10, &arena.router.hot_expert_offsets, 0);
+    batch.set_bytes(11, &params);
+    batch.dispatch([1, 1, 1], [256, 1, 1]);
+}
+
+pub(crate) fn encode_moe_experts_only(
+    ctx: &MetalContext,
+    batch: &mut CommandBatch<'_>,
+    model: (&TextConfig, &LayerWeights),
+    arena: &Arena,
+    m_rows: usize,
+) {
+    let (text, layer) = model;
+    let dispatch_hot = has_hot_tc(text, m_rows);
     let params = GroupedMoeParams {
-        num_active_experts: active_experts as u32,
+        num_active_experts: 0,
         hidden_size: text.hidden_size as u32,
         intermediate_size: text.intermediate_size as u32,
+        use_indirect_count: 1,
         gate_cap: text.mlp_gate_softcap,
         up_cap: text.mlp_up_softcap,
     };
-    let grids = (
-        (text.intermediate_size as u32).div_ceil(4),
-        (text.hidden_size as u32).div_ceil(4),
-        active_experts as u32,
-    );
     match &layer.moe.experts {
         ExpertWeights::Nvfp4 { .. } => {
-            encode_moe_nvfp4(ctx, batch, &layer.moe.experts, arena, (params, grids));
+            encode_moe_nvfp4_indirect(
+                ctx,
+                batch,
+                &layer.moe.experts,
+                arena,
+                (params, dispatch_hot),
+            );
         }
         ExpertWeights::Mxfp8 { .. } => {
-            encode_moe_mxfp8(ctx, batch, &layer.moe.experts, arena, (params, grids));
+            encode_moe_mxfp8_indirect(
+                ctx,
+                batch,
+                &layer.moe.experts,
+                arena,
+                (params, dispatch_hot),
+            );
         }
     }
+}
+
+pub(crate) fn encode_moe_combine_only(
+    ctx: &MetalContext,
+    batch: &mut CommandBatch<'_>,
+    text: &TextConfig,
+    arena: &Arena,
+    m_rows: usize,
+) {
     let combine = CombineRoutesParams {
         rows: m_rows as u32,
         hidden_size: text.hidden_size as u32,
@@ -743,12 +918,12 @@ pub(crate) fn encode_grouped_moe_only(
     };
     batch.set_pipeline(&ctx.pipelines().moe_combine_routes);
     batch.set_buffer(0, &arena.route_out, 0);
-    batch.set_buffer(1, &arena.router_weights, 0);
+    batch.set_buffer(1, &arena.router.weights, 0);
     batch.set_buffer(2, &arena.moe_out, 0);
     batch.set_bytes(3, &combine);
     batch.dispatch(
         [
-            (text.hidden_size as u32).div_ceil(16),
+            (text.hidden_size as u32).div_ceil(64),
             (m_rows as u32).div_ceil(16),
             1,
         ],
@@ -756,20 +931,30 @@ pub(crate) fn encode_grouped_moe_only(
     );
 }
 
-fn encode_moe_nvfp4(
+fn moe_route_slots(arena: &Arena, base_ind_off: usize) -> [(&MetalBuffer, &MetalBuffer, usize); 2] {
+    let router = &arena.router;
+    [
+        (&router.active_experts, &router.expert_offsets, base_ind_off),
+        (
+            &router.hot_active_experts,
+            &router.hot_expert_offsets,
+            base_ind_off + 24,
+        ),
+    ]
+}
+
+fn encode_moe_nvfp4_indirect(
     ctx: &MetalContext,
     batch: &mut CommandBatch<'_>,
     experts: &ExpertWeights,
     arena: &Arena,
-    cfg: (GroupedMoeParams, (u32, u32, u32)),
+    cfg: (GroupedMoeParams, bool),
 ) {
-    let (params, (w13_tgs, down_tgs, active)) = cfg;
+    let (params, dispatch_hot) = cfg;
     let ExpertWeights::Nvfp4 {
-        w_gate,
-        s_gate,
+        w_gate_up,
+        s_gate_up,
         gs_gate,
-        w_up,
-        s_up,
         gs_up,
         w_down,
         s_down,
@@ -778,78 +963,174 @@ fn encode_moe_nvfp4(
     else {
         return;
     };
-    batch.set_pipeline(&ctx.pipelines().moe_nvfp4_w13_swiglu);
-    batch.set_buffer(0, &arena.mlp_normed, 0);
-    batch.set_buffer(1, w_gate, 0);
-    batch.set_buffer(2, s_gate, 0);
-    batch.set_buffer(3, gs_gate, 0);
-    batch.set_buffer(4, w_up, 0);
-    batch.set_buffer(5, s_up, 0);
-    batch.set_buffer(6, gs_up, 0);
-    batch.set_buffer(7, &arena.active_experts, 0);
-    batch.set_buffer(8, &arena.expert_offsets, 0);
-    batch.set_buffer(9, &arena.sorted_tokens, 0);
-    batch.set_buffer(10, &arena.sorted_routes, 0);
-    batch.set_buffer(11, &arena.act_buf, 0);
-    batch.set_bytes(12, &params);
-    batch.dispatch([w13_tgs, active, 1], [128, 1, 1]);
+    let pipes = ctx.pipelines();
+    let pass_count = if dispatch_hot { 2 } else { 1 };
+    let w13_pipes = [&pipes.moe_nvfp4_w13_swiglu, &pipes.moe_nvfp4_w13_tc];
+    for (pipe, (act_exp, exp_off, ind_off)) in w13_pipes
+        .into_iter()
+        .zip(moe_route_slots(arena, 0))
+        .take(pass_count)
+    {
+        encode_nvfp4_w13_pass(
+            batch,
+            pipe,
+            (w_gate_up, s_gate_up, gs_gate, gs_up),
+            (arena, act_exp, exp_off, ind_off),
+            &params,
+        );
+    }
+    let down_pipes = [&pipes.moe_nvfp4_down, &pipes.moe_nvfp4_down_tc];
+    for (pipe, (act_exp, exp_off, ind_off)) in down_pipes
+        .into_iter()
+        .zip(moe_route_slots(arena, 12))
+        .take(pass_count)
+    {
+        encode_nvfp4_down_pass(
+            batch,
+            pipe,
+            (w_down, s_down, gs_down),
+            (arena, act_exp, exp_off, ind_off),
+            &params,
+        );
+    }
+}
 
-    batch.set_pipeline(&ctx.pipelines().moe_nvfp4_down);
+fn encode_nvfp4_w13_pass(
+    batch: &mut CommandBatch<'_>,
+    pipe: &metal::Pipeline,
+    weights: (&MetalBuffer, &MetalBuffer, &MetalBuffer, &MetalBuffer),
+    dispatch: (&Arena, &MetalBuffer, &MetalBuffer, usize),
+    params: &GroupedMoeParams,
+) {
+    let (w_gate_up, s_gate_up, gs_gate, gs_up) = weights;
+    let (arena, act_exp, exp_off, ind_off) = dispatch;
+    batch.set_pipeline(pipe);
+    batch.set_buffer(0, &arena.mlp_normed, 0);
+    batch.set_buffer(1, w_gate_up, 0);
+    batch.set_buffer(2, s_gate_up, 0);
+    batch.set_buffer(3, gs_gate, 0);
+    batch.set_buffer(4, gs_up, 0);
+    batch.set_buffer(5, act_exp, 0);
+    batch.set_buffer(6, exp_off, 0);
+    batch.set_buffer(7, &arena.router.sorted_tokens, 0);
+    batch.set_buffer(8, &arena.router.sorted_routes, 0);
+    batch.set_buffer(9, &arena.act_buf, 0);
+    batch.set_bytes(10, params);
+    batch.dispatch_indirect(&arena.router.indirect_args, ind_off, [64, 1, 1]);
+}
+
+fn encode_nvfp4_down_pass(
+    batch: &mut CommandBatch<'_>,
+    pipe: &metal::Pipeline,
+    weights: (&MetalBuffer, &MetalBuffer, &MetalBuffer),
+    dispatch: (&Arena, &MetalBuffer, &MetalBuffer, usize),
+    params: &GroupedMoeParams,
+) {
+    let (w_down, s_down, gs_down) = weights;
+    let (arena, act_exp, exp_off, ind_off) = dispatch;
+    batch.set_pipeline(pipe);
     batch.set_buffer(0, &arena.act_buf, 0);
     batch.set_buffer(1, w_down, 0);
     batch.set_buffer(2, s_down, 0);
     batch.set_buffer(3, gs_down, 0);
-    batch.set_buffer(4, &arena.active_experts, 0);
-    batch.set_buffer(5, &arena.expert_offsets, 0);
-    batch.set_buffer(6, &arena.sorted_routes, 0);
+    batch.set_buffer(4, act_exp, 0);
+    batch.set_buffer(5, exp_off, 0);
+    batch.set_buffer(6, &arena.router.sorted_routes, 0);
     batch.set_buffer(7, &arena.route_out, 0);
-    batch.set_bytes(8, &params);
-    batch.dispatch([down_tgs, active, 1], [128, 1, 1]);
+    batch.set_bytes(8, params);
+    batch.dispatch_indirect(&arena.router.indirect_args, ind_off, [64, 1, 1]);
 }
 
-fn encode_moe_mxfp8(
+fn encode_moe_mxfp8_indirect(
     ctx: &MetalContext,
     batch: &mut CommandBatch<'_>,
     experts: &ExpertWeights,
     arena: &Arena,
-    cfg: (GroupedMoeParams, (u32, u32, u32)),
+    cfg: (GroupedMoeParams, bool),
 ) {
-    let (params, (w13_tgs, down_tgs, active)) = cfg;
+    let (params, dispatch_hot) = cfg;
     let ExpertWeights::Mxfp8 {
-        w_gate,
-        s_gate,
-        w_up,
-        s_up,
+        w_gate_up,
+        s_gate_up,
         w_down,
         s_down,
     } = experts
     else {
         return;
     };
-    batch.set_pipeline(&ctx.pipelines().moe_mxfp8_w13_swiglu);
-    batch.set_buffer(0, &arena.mlp_normed, 0);
-    batch.set_buffer(1, w_gate, 0);
-    batch.set_buffer(2, s_gate, 0);
-    batch.set_buffer(3, w_up, 0);
-    batch.set_buffer(4, s_up, 0);
-    batch.set_buffer(5, &arena.active_experts, 0);
-    batch.set_buffer(6, &arena.expert_offsets, 0);
-    batch.set_buffer(7, &arena.sorted_tokens, 0);
-    batch.set_buffer(8, &arena.sorted_routes, 0);
-    batch.set_buffer(9, &arena.act_buf, 0);
-    batch.set_bytes(10, &params);
-    batch.dispatch([w13_tgs, active, 1], [128, 1, 1]);
+    let pipes = ctx.pipelines();
+    let pass_count = if dispatch_hot { 2 } else { 1 };
+    let w13_pipes = [&pipes.moe_mxfp8_w13_swiglu, &pipes.moe_mxfp8_w13_tc];
+    for (pipe, (act_exp, exp_off, ind_off)) in w13_pipes
+        .into_iter()
+        .zip(moe_route_slots(arena, 0))
+        .take(pass_count)
+    {
+        encode_mxfp8_w13_pass(
+            batch,
+            pipe,
+            (w_gate_up, s_gate_up),
+            (arena, act_exp, exp_off, ind_off),
+            &params,
+        );
+    }
+    let down_pipes = [&pipes.moe_mxfp8_down, &pipes.moe_mxfp8_down_tc];
+    for (pipe, (act_exp, exp_off, ind_off)) in down_pipes
+        .into_iter()
+        .zip(moe_route_slots(arena, 12))
+        .take(pass_count)
+    {
+        encode_mxfp8_down_pass(
+            batch,
+            pipe,
+            (w_down, s_down),
+            (arena, act_exp, exp_off, ind_off),
+            &params,
+        );
+    }
+}
 
-    batch.set_pipeline(&ctx.pipelines().moe_mxfp8_down);
+fn encode_mxfp8_w13_pass(
+    batch: &mut CommandBatch<'_>,
+    pipe: &metal::Pipeline,
+    weights: (&MetalBuffer, &MetalBuffer),
+    dispatch: (&Arena, &MetalBuffer, &MetalBuffer, usize),
+    params: &GroupedMoeParams,
+) {
+    let (w_gate_up, s_gate_up) = weights;
+    let (arena, act_exp, exp_off, ind_off) = dispatch;
+    batch.set_pipeline(pipe);
+    batch.set_buffer(0, &arena.mlp_normed, 0);
+    batch.set_buffer(1, w_gate_up, 0);
+    batch.set_buffer(2, s_gate_up, 0);
+    batch.set_buffer(3, act_exp, 0);
+    batch.set_buffer(4, exp_off, 0);
+    batch.set_buffer(5, &arena.router.sorted_tokens, 0);
+    batch.set_buffer(6, &arena.router.sorted_routes, 0);
+    batch.set_buffer(7, &arena.act_buf, 0);
+    batch.set_bytes(8, params);
+    batch.dispatch_indirect(&arena.router.indirect_args, ind_off, [64, 1, 1]);
+}
+
+fn encode_mxfp8_down_pass(
+    batch: &mut CommandBatch<'_>,
+    pipe: &metal::Pipeline,
+    weights: (&MetalBuffer, &MetalBuffer),
+    dispatch: (&Arena, &MetalBuffer, &MetalBuffer, usize),
+    params: &GroupedMoeParams,
+) {
+    let (w_down, s_down) = weights;
+    let (arena, act_exp, exp_off, ind_off) = dispatch;
+    batch.set_pipeline(pipe);
     batch.set_buffer(0, &arena.act_buf, 0);
     batch.set_buffer(1, w_down, 0);
     batch.set_buffer(2, s_down, 0);
-    batch.set_buffer(3, &arena.active_experts, 0);
-    batch.set_buffer(4, &arena.expert_offsets, 0);
-    batch.set_buffer(5, &arena.sorted_routes, 0);
+    batch.set_buffer(3, act_exp, 0);
+    batch.set_buffer(4, exp_off, 0);
+    batch.set_buffer(5, &arena.router.sorted_routes, 0);
     batch.set_buffer(6, &arena.route_out, 0);
-    batch.set_bytes(7, &params);
-    batch.dispatch([down_tgs, active, 1], [128, 1, 1]);
+    batch.set_bytes(7, params);
+    batch.dispatch_indirect(&arena.router.indirect_args, ind_off, [64, 1, 1]);
 }
 
 pub(crate) fn encode_final_norm(
@@ -866,13 +1147,14 @@ pub(crate) fn encode_final_norm(
         batch,
         (
             &arena.blocks_f32,
+            &arena.cur_f32,
             &weights.final_input_query,
             &arena.final_mixed_f32,
         ),
         AttnResParams {
             rows: m_rows as u32,
             hidden_size: text.hidden_size as u32,
-            num_sources: (num_blocks + 1) as u32,
+            num_blocks: num_blocks as u32,
             num_queries: 1,
             normalize_values: u32::from(text.attn_res_normalize_values),
             eps: text.rms_norm_eps,
@@ -901,15 +1183,19 @@ pub(crate) fn encode_dense(
     batch: &mut CommandBatch<'_>,
     proj: &DenseProjection,
     buffers: (&MetalBuffer, &MetalBuffer, &MetalBuffer),
-    run: (usize, DenseMode),
+    m_rows: usize,
 ) {
     let (input, out_bf16, out_f32) = buffers;
-    let (m_rows, _mode) = run;
-    encode_bf16_linear(
+    proj.encode_gemv(
         ctx,
         batch,
-        (input, &proj.bf16, out_bf16, out_f32),
-        (m_rows, proj.out_dim, proj.in_dim),
+        &GemvTarget {
+            input_bf16: input,
+            out_bf16,
+            out_f32,
+            rows: m_rows,
+            write_f32: false,
+        },
     );
 }
 
@@ -919,13 +1205,23 @@ pub(crate) fn encode_short_conv(
     dispatch: &ConvDispatch<'_>,
     arena: &Arena,
 ) {
+    let (add_residual, stage_boundary, boundary_block_idx, round_out_bf16) =
+        match dispatch.residual_op {
+            ConvResidual::None => (0u32, 0u32, 0u32, 0u32),
+            ConvResidual::AddFp32 => (1u32, 0u32, 0u32, 0u32),
+            ConvResidual::AddBf16 => (1u32, 0u32, 0u32, 1u32),
+            ConvResidual::StageBoundary(idx) => (0u32, 1u32, idx, 0u32),
+        };
     let params = ShortConvParams {
         rows: dispatch.m_rows as u32,
         channels: dispatch.channels as u32,
         kernel_size: dispatch.visit.kernel_size as u32,
         use_tree: u32::from(dispatch.use_tree),
-        add_residual: u32::from(dispatch.add_residual),
+        add_residual,
         record_hist: u32::from(dispatch.record_hist),
+        stage_boundary,
+        boundary_block_idx,
+        round_out_bf16,
     };
     batch.set_pipeline(&ctx.pipelines().fused_short_conv);
     batch.set_buffer(0, dispatch.input, 0);
@@ -936,7 +1232,8 @@ pub(crate) fn encode_short_conv(
     batch.set_buffer(5, dispatch.residual, 0);
     batch.set_buffer(6, dispatch.out_bf16, 0);
     batch.set_buffer(7, dispatch.out_f32, 0);
-    batch.set_bytes(8, &params);
+    batch.set_buffer(8, &arena.blocks_f32, 0);
+    batch.set_bytes(9, &params);
     batch.dispatch(
         [(dispatch.channels as u32).div_ceil(128), 1, 1],
         [128, 1, 1],
@@ -950,7 +1247,7 @@ fn encode_kv_conv(
     state: (&Arena, &VisitCache, usize),
     cfg: (&TextConfig, &LayerRunArgs),
 ) {
-    let (conv, raw_in, dyn_in, conv_out) = io;
+    let (conv, raw_in, dyn_buf, conv_out) = io;
     let (arena, visit, slot) = state;
     let (text, args) = cfg;
     match conv {
@@ -968,22 +1265,12 @@ fn encode_kv_conv(
                 m_rows: args.m_rows,
                 channels: arena.kv_dim,
                 use_tree: args.mode.is_tree(),
-                add_residual: false,
                 record_hist: args.mode.records_hist(),
+                residual_op: ConvResidual::None,
             },
             arena,
         ),
-        ConvWeights::Dynamic {
-            static_weight,
-            weight_proj,
-        } => {
-            let dyn_dim = text.num_key_value_heads * text.sconv_kernel_size;
-            encode_bf16_linear(
-                ctx,
-                batch,
-                (dyn_in, weight_proj, &arena.dyn_w, &arena.dummy_f32),
-                (args.m_rows, dyn_dim, text.hidden_size),
-            );
+        ConvWeights::Dynamic { static_weight, .. } => {
             let params = DynShortConvParams {
                 rows: args.m_rows as u32,
                 channels: arena.kv_dim as u32,
@@ -996,7 +1283,7 @@ fn encode_kv_conv(
             batch.set_pipeline(&ctx.pipelines().fused_dynamic_short_conv);
             batch.set_buffer(0, raw_in, 0);
             batch.set_buffer(1, static_weight, 0);
-            batch.set_buffer(2, &arena.dyn_w, 0);
+            batch.set_buffer(2, dyn_buf, 0);
             batch.set_buffer(3, &visit.conv_states[slot], 0);
             batch.set_buffer(4, &visit.conv_hist[slot], 0);
             batch.set_buffer(5, &arena.tree_parents, 0);
@@ -1028,7 +1315,7 @@ fn encode_bf16_linear(
         batch.set_buffer(2, out_bf16, 0);
         batch.set_buffer(3, out_f32, 0);
         batch.set_bytes(4, &params);
-        batch.dispatch([(n_cols as u32).div_ceil(4), 1, 1], [128, 1, 1]);
+        batch.dispatch([(n_cols as u32).div_ceil(8), 1, 1], [64, 1, 1]);
     } else {
         batch.set_pipeline(&ctx.pipelines().bf16_gemm_tiled);
         batch.set_buffer(0, input, 0);
@@ -1050,15 +1337,16 @@ fn encode_bf16_linear(
 fn encode_attn_res(
     ctx: &MetalContext,
     batch: &mut CommandBatch<'_>,
-    buffers: (&MetalBuffer, &MetalBuffer, &MetalBuffer),
+    buffers: (&MetalBuffer, &MetalBuffer, &MetalBuffer, &MetalBuffer),
     params: AttnResParams,
 ) {
-    let (sources, queries, out) = buffers;
+    let (blocks, partial_in, queries, out) = buffers;
     batch.set_pipeline(&ctx.pipelines().fused_attention_residual);
-    batch.set_buffer(0, sources, 0);
-    batch.set_buffer(1, queries, 0);
-    batch.set_buffer(2, out, 0);
-    batch.set_bytes(3, &params);
+    batch.set_buffer(0, blocks, 0);
+    batch.set_buffer(1, partial_in, 0);
+    batch.set_buffer(2, queries, 0);
+    batch.set_buffer(3, out, 0);
+    batch.set_bytes(4, &params);
     batch.dispatch([params.rows, params.num_queries, 1], [256, 1, 1]);
 }
 
@@ -1078,23 +1366,51 @@ fn encode_rmsnorm_f32(
     batch.dispatch([params.rows, 1, 1], [256, 1, 1]);
 }
 
-fn encode_ctrl_rmsnorm(
-    ctx: &MetalContext,
+fn encode_ctrl_batched(
+    gpu: (&MetalContext, &Arena),
     batch: &mut CommandBatch<'_>,
     inputs: (&MetalBuffer, usize, &MetalBuffer, usize),
-    weights: (&MessageControllerWeights, &MetalBuffer, &MetalBuffer),
+    weights: (&MessageControllerWeights, &MetalBuffer, [&MetalBuffer; 3]),
     params: MessageCtrlParams,
 ) {
+    let (ctx, arena) = gpu;
     let (x_in, x_off, msg_in, msg_off) = inputs;
-    let (ctrl, gamma, out_bf16) = weights;
-    batch.set_pipeline(&ctx.pipelines().fused_message_controller_rmsnorm);
+    let (ctrl, gamma, outs) = weights;
+    let pipes = ctx.pipelines();
+
+    batch.set_pipeline(&pipes.ctrl_norm_pair);
     batch.set_buffer(0, x_in, x_off);
     batch.set_buffer(1, msg_in, msg_off);
-    batch.set_buffer(2, &ctrl.down_weight, 0);
+    batch.set_buffer(2, &arena.ctrl.in_bf16, 0);
+    batch.set_bytes(3, &params);
+    batch.dispatch([params.rows, params.streams, 1], [256, 1, 1]);
+
+    batch.set_pipeline(&pipes.ctrl_down_proj);
+    batch.set_buffer(0, &arena.ctrl.in_bf16, 0);
+    batch.set_buffer(1, &ctrl.down_weight, 0);
+    batch.set_buffer(2, &arena.ctrl.hidden_f32, 0);
+    batch.set_bytes(3, &params);
+    batch.dispatch([params.rank.div_ceil(2), params.streams, 1], [64, 1, 1]);
+
+    batch.set_pipeline(&pipes.ctrl_up_blend);
+    batch.set_buffer(0, x_in, x_off);
+    batch.set_buffer(1, msg_in, msg_off);
+    batch.set_buffer(2, &arena.ctrl.hidden_f32, 0);
     batch.set_buffer(3, &ctrl.forget_weight, 0);
     batch.set_buffer(4, &ctrl.gain_weight, 0);
-    batch.set_buffer(5, gamma, 0);
-    batch.set_buffer(6, out_bf16, 0);
-    batch.set_bytes(7, &params);
-    batch.dispatch([params.rows, 1, 1], [256, 1, 1]);
+    batch.set_buffer(5, &arena.ctrl.blend_f32, 0);
+    batch.set_bytes(6, &params);
+    batch.dispatch(
+        [params.hidden_size.div_ceil(32), params.streams, 1],
+        [128, 1, 1],
+    );
+
+    batch.set_pipeline(&pipes.ctrl_rmsnorm_out);
+    batch.set_buffer(0, &arena.ctrl.blend_f32, 0);
+    batch.set_buffer(1, gamma, 0);
+    batch.set_buffer(2, outs[0], 0);
+    batch.set_buffer(3, outs[1], 0);
+    batch.set_buffer(4, outs[2], 0);
+    batch.set_bytes(5, &params);
+    batch.dispatch([params.rows, params.streams, 1], [256, 1, 1]);
 }

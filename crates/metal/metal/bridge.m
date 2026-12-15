@@ -193,6 +193,11 @@ void fusor_metal_batch_set_bytes(
     [enc setBytes:data length:len atIndex:index];
 }
 
+void fusor_metal_batch_memory_barrier(const FusorMetalBatch *batch) {
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)batch->encoder;
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+}
+
 void fusor_metal_batch_dispatch(
     const FusorMetalBatch *batch,
     uint32_t grid_x,
@@ -206,6 +211,22 @@ void fusor_metal_batch_dispatch(
     MTLSize grid = MTLSizeMake(grid_x, grid_y, grid_z);
     MTLSize tg = MTLSizeMake(tg_x, tg_y, tg_z);
     [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+}
+
+void fusor_metal_batch_dispatch_indirect(
+    const FusorMetalBatch *batch,
+    void *indirect_buf_handle,
+    size_t indirect_offset,
+    uint32_t tg_x,
+    uint32_t tg_y,
+    uint32_t tg_z
+) {
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)batch->encoder;
+    id<MTLBuffer> buf = (__bridge id<MTLBuffer>)indirect_buf_handle;
+    MTLSize tg = MTLSizeMake(tg_x, tg_y, tg_z);
+    [enc dispatchThreadgroupsWithIndirectBuffer:buf
+                           indirectBufferOffset:indirect_offset
+                          threadsPerThreadgroup:tg];
 }
 
 FusorMetalTiming fusor_metal_batch_commit_wait(FusorMetalBatch *batch) {

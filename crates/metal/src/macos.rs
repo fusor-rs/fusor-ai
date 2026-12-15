@@ -286,6 +286,11 @@ impl CommandBatch<'_> {
         }
     }
 
+    pub fn memory_barrier(&mut self) {
+        // SAFETY: `self.raw` is an active compute command encoder.
+        unsafe { crate::ffi::fusor_metal_batch_memory_barrier(&self.raw) };
+    }
+
     pub fn dispatch(&mut self, grid: [u32; 3], threadgroup: [u32; 3]) {
         // SAFETY: `self.raw` is active with pipeline and buffers bound by caller.
         unsafe {
@@ -294,6 +299,34 @@ impl CommandBatch<'_> {
                 grid[0],
                 grid[1],
                 grid[2],
+                threadgroup[0],
+                threadgroup[1],
+                threadgroup[2],
+            );
+        }
+    }
+
+    pub fn dispatch_indirect(
+        &mut self,
+        indirect_buffer: &MetalBuffer,
+        offset: usize,
+        threadgroup: [u32; 3],
+    ) {
+        assert_eq!(
+            offset % 4,
+            0,
+            "Metal indirect dispatch offset must be 4-byte aligned"
+        );
+        assert!(
+            offset + 12 <= indirect_buffer.len,
+            "Metal indirect buffer too small for 3x u32 grid arguments"
+        );
+        // SAFETY: `self.raw` is active and `indirect_buffer` has >= 12 bytes at 4-byte align.
+        unsafe {
+            crate::ffi::fusor_metal_batch_dispatch_indirect(
+                &self.raw,
+                indirect_buffer.handle.as_ptr(),
+                offset,
                 threadgroup[0],
                 threadgroup[1],
                 threadgroup[2],

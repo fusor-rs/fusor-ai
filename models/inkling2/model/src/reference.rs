@@ -410,8 +410,8 @@ fn attend_with_relbias_sink(
         let q_head = &q_vec[head * text.head_dim..(head + 1) * text.head_dim];
         let r_head = &r_vec[head * text.d_rel..(head + 1) * text.d_rel];
         let mut scores = Vec::with_capacity(seq_len - k_start + 1);
-        for k_pos in k_start..seq_len {
-            let k_head = &cache.keys[k_pos][kv_h * text.head_dim..(kv_h + 1) * text.head_dim];
+        for (k_pos, key_row) in cache.keys.iter().enumerate().take(seq_len).skip(k_start) {
+            let k_head = &key_row[kv_h * text.head_dim..(kv_h + 1) * text.head_dim];
             let mut score = dot_f32(q_head, k_head) * scale;
             let dist = pos - k_pos;
             if dist < text.rel_extent {
