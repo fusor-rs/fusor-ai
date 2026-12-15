@@ -1,6 +1,9 @@
-#![expect(
-    unsafe_code,
-    reason = "SME2 assembly kernels and runtime feature detection"
+#![cfg_attr(
+    target_os = "macos",
+    expect(
+        unsafe_code,
+        reason = "SME2 assembly kernels and runtime feature detection"
+    )
 )]
 
 #[cfg(not(target_os = "macos"))]
@@ -12,9 +15,6 @@ use crate::matmul::Quantized;
 use crate::quant::QUAD;
 use crate::quant::QuantFormat;
 
-/// Minimum activation rows before `f32_matmul` dispatches to SME2.
-pub(crate) const F32_MIN_ROWS: usize = 5;
-
 /// Minimum activation rows before `quant_matmul` dispatches to SME2 for `format`.
 pub(crate) const fn quant_min_rows(format: QuantFormat) -> usize {
     match format {
@@ -24,6 +24,13 @@ pub(crate) const fn quant_min_rows(format: QuantFormat) -> usize {
 }
 
 /// Quantized weight matrix view passed into the SME2 kernel.
+#[cfg_attr(
+    not(target_os = "macos"),
+    expect(
+        dead_code,
+        reason = "constructed by matmul::quant_matmul before the non-macOS unreachable stub"
+    )
+)]
 pub(crate) struct QuantMatrix<'a> {
     pub(crate) format: QuantFormat,
     pub(crate) quants: &'a [u8],
@@ -70,9 +77,12 @@ mod macos {
     use std::ptr::null;
     use std::sync::atomic::{AtomicU8, Ordering};
 
-    use super::{F32_MIN_ROWS, QuantMatrix};
+    use super::QuantMatrix;
     use crate::matmul::Quantized;
     use crate::quant::{BLOCK, QUAD, QuantFormat, TERNARY_GROUP};
+
+    /// Minimum activation rows before `f32_matmul` dispatches to SME2.
+    const F32_MIN_ROWS: usize = 5;
 
     const SVL_BYTES: usize = 64;
     const TILE: usize = 32;
